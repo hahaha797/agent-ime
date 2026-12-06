@@ -4,6 +4,44 @@
 
 已在 Ubuntu 22.04.5 的 GNOME X11 会话验证注册。拼音、建议预览、翻页和切换焦点后取消均通过隔离 IBus 测试，建议接口使用本地模拟服务验证。
 
+## 本地双行候选版本（0.1.3）
+
+候选窗跟随输入光标，显示在光标下方；靠近屏幕底部时自动移到上方，并适配 GNOME 缩放显示。候选窗分为两行：上行是 Rime 普通候选，使用数字键、空格或鼠标选字，`PgUp` / `PgDn` 翻页；下行是 AI 预测推荐。**AI 预测默认关闭**，下行显示「AI 预测已关闭」，不会因日常输入请求模型服务。
+
+![浅色双行候选与本地纠错](docs/candidates-correction.png)
+
+本地拼音纠错默认开启。常见的单次漏键、多按一个字母、相邻字母颠倒和同排邻键误按，会在普通候选后补充最多两项带「〔纠错〕」标记的词；按该项数字或点击即可一次提交整段，例如 `nihap` →「你好」、`zhongguoo` →「中国」。普通候选排序和空格选字保持原有行为，补充项仅在第一页显示。纠错读取本地词库与词频，覆盖常用的 2–6 字词、4–32 个小写拼音字母及一处按键错误；密码、私密字段和终端不显示补充纠错。长句、多处错误和未收录的词可能没有纠错项。
+
+可在 `~/.config/agent-ime/settings.ini` 中单独关闭本地纠错，然后重新登录或重启 IBus：
+
+```ini
+[correction]
+enabled=false
+```
+
+开启预测后，停止输入 500 毫秒才会请求模型，新输入和离开输入框会取消旧请求。`Tab` / `Alt+1` 选择第一项，`Alt+2` / `Alt+3` 选择其余推荐，也可鼠标点击。预测仅发送当前拼音和当前页前五个普通候选，不发送应用里的周围文本。密码、私密输入框和终端不启用预测。
+
+要启用预测，先运行 `agent-ime --configure`，再编辑 `~/.config/agent-ime/settings.ini` 并重新登录或重启 IBus：
+
+```ini
+[prediction]
+enabled=true
+delay_ms=500
+```
+
+改成 `enabled=false` 即关闭预测。双行窗口使用 GTK3，适用于本机 GNOME X11 会话。
+
+也可安装到当前用户目录。先安装下文的构建与词库依赖，在源码目录运行：
+
+```bash
+make
+/usr/bin/python3 install-user.py --activate
+```
+
+程序位于 `~/.local/lib/agent-ime`，命令位于 `~/.local/bin/agent-ime`，IBus 组件位于 `~/.local/share/ibus/component/agent-ime.xml`。安装器会为 GNOME IBus 服务加入用户组件搜索路径，并重启 IBus。输入源名称是「智能建议拼音」，用 `Super+Space` 切换。
+
+常规安装使用系统库和 `/usr/share/rime-data`。`build/runtime/usr` 是可选的本地依赖目录，不包含在仓库中；已有该目录时，安装器会复制其中的 Rime 数据与部分运行库。再次运行安装命令可更新程序并保留已有设置。
+
 ## 安装与启用
 
 amd64 `.deb` 可从发布页下载，也可按下文从源码构建。 [GitHub Releases](https://github.com/hahaha797/agent-ime/releases)
@@ -11,7 +49,7 @@ amd64 `.deb` 可从发布页下载，也可按下文从源码构建。 [GitHub R
 在软件包所在目录运行以下命令。
 
 ```bash
-sudo apt install ./agent-ime_0.1.1_amd64.deb
+sudo apt install ./agent-ime_0.1.3_amd64.deb
 ```
 
 打开「设置 → 键盘 → 输入源」，在「中文（中国）」下添加「智能建议拼音」。用 `Super+Space` 切换输入源，输入拼音后按 `Space` 选字。
@@ -47,12 +85,15 @@ shortcut=Control+Alt+k
 在 Ubuntu 22.04 中安装构建依赖并打包。`librime-dev` 和拼音数据来自 `universe` 仓库。
 
 ```bash
-sudo apt install build-essential pkg-config libglib2.0-dev libibus-1.0-dev librime-dev
+sudo apt install build-essential pkg-config libglib2.0-dev libibus-1.0-dev librime-dev libgtk-3-dev ibus librime-data rime-data-luna-pinyin python3-gi gir1.2-ibus-1.0 gir1.2-gtk-3.0 xvfb
 make test
+make test-engine
+make test-correction
+make test-popup
 make deb
 ```
 
-`make test` 运行模型后端的测试。构建好的 `.deb` 位于 `dist/`。卸载命令为 `sudo apt remove agent-ime`。
+`make test` 运行模型后端的测试。`make test-engine` 使用临时 IBus 会话和本地模拟接口，验证离线选字、本地纠错、默认关闭预测、预测选择与取消，不触碰当前桌面输入源；需安装 `python3-gi`、`gir1.2-ibus-1.0`、`gir1.2-gtk-3.0`。`make test-correction` 验证真实词库纠错、正常拼音保护与性能，读取 `AGENT_IME_RIME_DATA` 或 `/usr/share/rime-data`。`make test-popup` 使用 Xvfb 验证 1× / 2× 缩放下的光标定位、移动跟随及屏幕边缘处理，需安装 `xvfb`。构建好的 `.deb` 位于 `dist/`。系统软件包的卸载命令为 `sudo apt remove agent-ime`。
 
 如果输入源列表未显示「智能建议拼音」，在 GNOME 桌面的终端重启 IBus 并检查注册状态，然后重新打开设置。也可以注销后重新登录。
 

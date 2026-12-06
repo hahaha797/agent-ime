@@ -134,6 +134,96 @@ class AdviceTests(unittest.TestCase):
             get_key.assert_not_called()
             self.assertFalse(path.exists())
 
+    def test_prediction_request_uses_explicit_pinyin_and_returns_short_candidates(self):
+        payload = {"pinyin": "nihao", "candidates": ["你好", "拟好"], "context": ""}
+        content = json.dumps(["你好呀", "你好，很高兴认识你！", "你好，今天过得怎么样？"],
+                             ensure_ascii=False)
+        body = json.dumps({"choices": [{"message": {"content": content}}]},
+                          ensure_ascii=False).encode("utf-8")
+        self.set_http_response("200 OK", body)
+        self.assertEqual(backend.get_predictions(payload, self.settings), json.loads(content))
+        method, path, request_body, _ = self.connection.request.call_args.args
+        request = json.loads(request_body)
+        self.assertEqual((method, path), ("POST", "/v1/chat/completions"))
+        self.assertEqual(json.loads(request["messages"][-1]["content"]), payload)
+        self.assertLessEqual(request["max_tokens"], 400)
+        self.assertEqual(request["messages"][0]["content"], backend.PREDICTION_PROMPT)
+
+    def test_prediction_filters_duplicates_control_characters_and_explanations(self):
+        payload = {"pinyin": "nihao", "candidates": ["你好"], "context": ""}
+        content = "```json\n" + json.dumps([
+            "你好", "  你好呀  ", "你好呀", "推荐：你好呀", "一" * 41,
+            "第一行\n第二行", "隐\u200b藏字符", 9, None, "你好吗", "你好啊", "第四项",
+        ], ensure_ascii=False) + "\n```"
+        with patch.object(backend, "chat_completion", return_value=content):
+            self.assertEqual(backend.get_predictions(payload, self.settings),
+                             ["你好呀", "你好吗", "你好啊"])
+
+    def test_invalid_prediction_payload_never_calls_service(self):
+        valid = {"pinyin": "nihao", "candidates": ["你好"], "context": ""}
+        invalid = [
+            None, [], {}, {**valid, "extra": "x"},
+            {**valid, "pinyin": " "}, {**valid, "pinyin": 1},
+            {**valid, "pinyin": "a" * 257}, {**valid, "pinyin": "ni\x00hao"},
+            {**valid, "candidates": "你好"}, {**valid, "candidates": [None]},
+            {**valid, "candidates": [""]}, {**valid, "candidates": ["你好"] * 11},
+            {**valid, "context": "x" * 1001}, {**valid, "context": ["x"]},
+            {**valid, "context": "hidden\u200btext"},
+        ]
+        for payload in invalid:
+            with self.subTest(payload=payload), self.assertRaises(backend.AdviceError):
+                backend.get_predictions(payload, self.settings)
+        self.http.assert_not_called()
+
+    def test_prediction_checks_total_utf8_payload_limit(self):
+        payload = {"pinyin": "a", "candidates": ["𠮷" * 256] * 10,
+                   "context": "𠮷" * 1000}
+        with self.assertRaisesRegex(backend.AdviceError, "太长"):
+            backend.get_predictions(payload, self.settings)
+        self.http.assert_not_called()
+
+    def test_prediction_rejects_free_prose_and_accepts_empty_array(self):
+        payload = {"pinyin": "nihao", "candidates": [], "context": ""}
+        for content in ["建议你输入你好。", '{"predictions": ["你好"]}']:
+            with patch.object(backend, "chat_completion", return_value=content), \
+                    self.assertRaisesRegex(backend.AdviceError, "有效的预测"):
+                backend.get_predictions(payload, self.settings)
+        with patch.object(backend, "chat_completion", return_value="[]"):
+            self.assertEqual(backend.get_predictions(payload, self.settings), [])
+
+    def test_prediction_cli_outputs_json_or_lines(self):
+        payload = {"pinyin": "nihao", "candidates": ["你好"], "context": ""}
+        for lines in [False, True]:
+            output = BytesIO()
+            argv = ["agent-ime", "--predict"] + (["--lines"] if lines else [])
+            with (
+                patch("sys.argv", argv),
+                patch("sys.stdin", SimpleNamespace(buffer=BytesIO(json.dumps(payload).encode()))),
+                patch("sys.stdout", SimpleNamespace(buffer=output)),
+                patch.object(backend, "read_config", return_value=self.settings),
+                patch.object(backend, "get_predictions", return_value=["你好呀", "你好吗"]) as predict,
+                patch("signal.signal"), patch("signal.alarm"),
+            ):
+                self.assertEqual(backend.main(), 0)
+            predict.assert_called_once_with(payload, self.settings)
+            if lines:
+                self.assertEqual(output.getvalue().decode(), "你好呀\n你好吗")
+            else:
+                self.assertEqual(json.loads(output.getvalue()), ["你好呀", "你好吗"])
+
+    def test_invalid_prediction_json_cli_returns_short_error_without_network(self):
+        errors = BytesIO()
+        with (
+            patch("sys.argv", ["agent-ime", "--predict"]),
+            patch("sys.stdin", SimpleNamespace(buffer=BytesIO(b"{invalid"))),
+            patch("sys.stderr", SimpleNamespace(buffer=errors)),
+            patch.object(backend, "read_config", return_value=self.settings),
+            patch("signal.signal"), patch("signal.alarm"),
+        ):
+            self.assertEqual(backend.main(), 1)
+        self.assertIn("预测输入格式无效", errors.getvalue().decode())
+        self.http.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

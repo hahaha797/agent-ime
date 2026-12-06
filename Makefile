@@ -1,9 +1,9 @@
 CC ?= cc
 PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O2
-VERSION := 0.1.1
+VERSION := 0.1.3
 ARCH := $(shell dpkg --print-architecture)
-IBUS_MODULES := ibus-1.0 gio-2.0 rime
+IBUS_MODULES := ibus-1.0 gio-2.0 rime gtk+-3.0
 BUILD_DIR := build
 ENGINE := $(BUILD_DIR)/agent-ime
 PACKAGE_ROOT := $(BUILD_DIR)/package
@@ -11,15 +11,15 @@ PACKAGE := dist/agent-ime_$(VERSION)_$(ARCH).deb
 ENGINE_DIR := /usr/lib/agent-ime
 COMPONENT_DIR := /usr/share/ibus/component
 
-.PHONY: all install deb test clean
+.PHONY: all install deb test test-engine test-popup test-correction clean
 
 all: $(ENGINE)
 
-$(ENGINE): src/engine.c Makefile
+$(ENGINE): src/engine.c src/candidate-popup.c src/candidate-popup.h src/pinyin-corrector.c src/pinyin-corrector.h Makefile
 	$(PKG_CONFIG) --print-errors --exists $(IBUS_MODULES)
 	mkdir -p $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra \
-		$$($(PKG_CONFIG) --cflags $(IBUS_MODULES)) $(LDFLAGS) -o "$@" "$<" \
+		$$($(PKG_CONFIG) --cflags $(IBUS_MODULES)) $(LDFLAGS) -o "$@" src/engine.c src/candidate-popup.c src/pinyin-corrector.c \
 		$$($(PKG_CONFIG) --libs $(IBUS_MODULES)) $(LDLIBS)
 
 install: $(ENGINE)
@@ -43,6 +43,30 @@ $(PACKAGE): $(ENGINE) backend.py packaging/agent-ime packaging/agent-ime.xml pac
 
 test:
 	PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest -v test_backend
+
+test-engine: $(ENGINE)
+	PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 test_engine.py -v
+
+$(BUILD_DIR)/test-pinyin-corrector: tests/test-pinyin-corrector.c src/pinyin-corrector.c src/pinyin-corrector.h
+	mkdir -p $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Isrc \
+		$$($(PKG_CONFIG) --cflags glib-2.0 rime) $(LDFLAGS) -o "$@" \
+		tests/test-pinyin-corrector.c src/pinyin-corrector.c \
+		$$($(PKG_CONFIG) --libs glib-2.0 rime) $(LDLIBS)
+
+test-correction: $(BUILD_DIR)/test-pinyin-corrector
+	$(BUILD_DIR)/test-pinyin-corrector
+
+$(BUILD_DIR)/test-candidate-position: tests/test-candidate-position.c src/candidate-popup.c src/candidate-popup.h
+	mkdir -p $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Isrc \
+		$$($(PKG_CONFIG) --cflags gtk+-3.0 x11) $(LDFLAGS) -o "$@" \
+		tests/test-candidate-position.c src/candidate-popup.c \
+		$$($(PKG_CONFIG) --libs gtk+-3.0 x11) $(LDLIBS)
+
+test-popup: $(BUILD_DIR)/test-candidate-position
+	GDK_SCALE=1 xvfb-run -a -s '-screen 0 2000x1200x24' $(BUILD_DIR)/test-candidate-position
+	GDK_SCALE=2 xvfb-run -a -s '-screen 0 2000x1200x24' $(BUILD_DIR)/test-candidate-position
 
 clean:
 	rm -rf "$(BUILD_DIR)" dist

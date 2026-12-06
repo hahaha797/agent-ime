@@ -1,0 +1,106 @@
+#!/usr/bin/python3
+"""Install a built Agent IME for the current GNOME/IBus user without root."""
+
+import argparse
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+
+
+def write(path, text, executable=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o755 if executable else 0o644)
+
+
+def copy_atomic(source, target):
+    """Replace files safely even while the installed engine is running."""
+    target = Path(target)
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".agent-ime-", delete=False) as temporary:
+        staged = Path(temporary.name)
+    try:
+        shutil.copy2(source, staged)
+        staged.replace(target)
+    finally:
+        staged.unlink(missing_ok=True)
+    return str(target)
+
+
+def install():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--activate", action="store_true", help="restart IBus and add the GNOME input source")
+    args = parser.parse_args()
+    repo = Path(__file__).resolve().parent
+    prefix = Path.home() / ".local"
+    target = prefix / "lib/agent-ime"
+    target.mkdir(parents=True, exist_ok=True)
+    copy_atomic(repo / "build/agent-ime", target / "engine")
+    copy_atomic(repo / "backend.py", target / "backend.py")
+    runtime = repo / "build/runtime/usr"
+    libdir = target / "lib"
+    libdir.mkdir(exist_ok=True)
+    # Bundle only libraries missing on this host; GTK and GLib use system packages.
+    for name in ("librime.so.1*", "libglog.so.0*", "libgflags.so.2.2*", "libleveldb.so.1*",
+                 "libcapnp-*.so", "libkj-*.so"):
+        for library in (runtime / "lib/x86_64-linux-gnu").glob(name):
+            copy_atomic(library.resolve(), libdir / library.name)
+    data_source = runtime / "share/rime-data"
+    if not data_source.is_dir():
+        data_source = Path("/usr/share/rime-data")
+    shutil.copytree(data_source, target / "rime-data", dirs_exist_ok=True, copy_function=copy_atomic)
+    write(target / "run-engine", "#!/bin/sh\n"
+          'agent_ime_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
+          'export LD_LIBRARY_PATH="$agent_ime_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
+          'export AGENT_IME_RIME_DATA="$agent_ime_dir/rime-data"\n'
+          'export AGENT_IME_BACKEND="$agent_ime_dir/backend.py"\n'
+          'exec "$agent_ime_dir/engine" "$@"\n', executable=True)
+    write(prefix / "bin/agent-ime", "#!/bin/sh\nexec /usr/bin/python3 "
+          + shlex.quote(str(target / "backend.py")) + ' "$@"\n', executable=True)
+    component_path = prefix / "share/ibus/component/agent-ime.xml"
+    component = ET.parse(repo / "packaging/agent-ime.xml")
+    component.find("exec").text = shlex.quote(str(target / "run-engine"))
+    component_path.parent.mkdir(parents=True, exist_ok=True)
+    component.write(component_path, encoding="utf-8", xml_declaration=True)
+    # IBus 1.5 does not scan user component directories unless explicitly listed.
+    write(Path.home() / ".config/systemd/user/org.freedesktop.IBus.session.GNOME.service.d/agent-ime.conf",
+          '[Service]\nEnvironment="IBUS_COMPONENT_PATH=/usr/share/ibus/component:'
+          + str(component_path.parent) + '"\n')
+    settings = Path.home() / ".config/agent-ime/settings.ini"
+    if not settings.exists():
+        write(settings, "[prediction]\nenabled=false\ndelay_ms=500\n\n"
+              "[correction]\nenabled=true\n\n[ibus]\nshortcut=Control+Alt+j\n")
+    for name in ("README.md", "LICENSE"):
+        copy_atomic(repo / name, target / name)
+    env = dict(os.environ, LD_LIBRARY_PATH=str(libdir))
+    linked = subprocess.run(["ldd", str(target / "engine")], env=env,
+                            check=True, capture_output=True, text=True).stdout
+    if "not found" in linked:
+        raise SystemExit("Missing runtime libraries:\n" + linked)
+    print(f"Installed: {target}")
+    if args.activate:
+        from gi.repository import Gio
+
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        cache = Path.home() / ".cache/ibus/bus/registry"
+        if cache.exists() and not cache.with_suffix(".before-agent-ime").exists():
+            shutil.copy2(cache, cache.with_suffix(".before-agent-ime"))
+        registry_env = dict(os.environ, IBUS_COMPONENT_PATH=
+                            "/usr/share/ibus/component:" + str(component_path.parent))
+        subprocess.run(["ibus", "write-cache"], env=registry_env, check=True)
+        subprocess.run(["systemctl", "--user", "restart", "org.freedesktop.IBus.session.GNOME.service"], check=True)
+        sources = Gio.Settings.new("org.gnome.desktop.input-sources")
+        values = sources.get_value("sources").unpack()
+        if ("ibus", "agent-ime") not in values:
+            from gi.repository import GLib
+
+            sources.set_value("sources", GLib.Variant("a(ss)", values + [("ibus", "agent-ime")]))
+            Gio.Settings.sync()
+        print("Added GNOME input source: 智能建议拼音 (Super+Space to switch)")
+
+
+if __name__ == "__main__":
+    install()
