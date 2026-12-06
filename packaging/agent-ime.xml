@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component>
+    <name>org.freedesktop.IBus.AgentIME</name>
+    <description>Offline Pinyin with on-demand advice</description>
+    <exec>/usr/lib/agent-ime/agent-ime</exec>
+    <version>0.1.1</version>
+    <author>hahaha797</author>
+    <license>GPL-3.0-or-later</license>
+    <homepage>https://github.com/hahaha797/agent-ime</homepage>
+    <textdomain></textdomain>
+    <engines>
+        <engine>
+            <name>agent-ime</name>
+            <longname>智能建议拼音</longname>
+            <description>离线拼音和智能建议</description>
+            <language>zh_CN</language>
+            <icon>ibus-keyboard</icon>
+            <layout>default</layout>
+            <rank>80</rank>
+            <symbol>智</symbol>
+        </engine>
+    </engines>
+</component>

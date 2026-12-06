@@ -1,0 +1,19 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: agent-ime
+Upstream-Contact: hahaha797 <1205574483@qq.com>
+Source: https://github.com/hahaha797/agent-ime
+
+Files: *
+Copyright: 2026 hahaha797
+License: GPL-3.0-or-later
+
+License: GPL-3.0-or-later
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, either version 3 of the License, or
+ (at your option) any later version.
+ .
+ The full text is included in LICENSE.
+ .
+ IBus, GLib, Rime, and Luna Pinyin data are supplied by Ubuntu packages.
+ See their respective /usr/share/doc/<package>/copyright files.
