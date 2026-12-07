@@ -23,6 +23,11 @@
 #define PREVIEW_ROWS 7
 #define PREVIEW_WIDTH 54
 #define REPLY_PREFIX "可选回复："
+#define PREDICTION_CONTEXT_CHARS 240
+#define PREDICTION_PINYIN_CHARS 1024
+#define PREDICTION_CANDIDATE_CHARS 240
+#define PREDICTION_RESULT_CHARS 120
+#define LEARNING_QUEUE_LIMIT 16
 
 #define SHORTCUT_MODIFIERS (IBUS_CONTROL_MASK | IBUS_MOD1_MASK | IBUS_SHIFT_MASK | \
                             IBUS_MOD4_MASK | IBUS_SUPER_MASK | IBUS_HYPER_MASK | IBUS_META_MASK)
@@ -70,7 +75,10 @@ typedef struct {
     gchar *prediction_payload;
     gchar *prediction_status;
     GPtrArray *predictions;
+    gboolean fallback_predictions;
     guint prediction_key_guard;
+    GString *recent_text;
+    gchar *continuation_anchor;
 
     GPtrArray *corrections;
     gchar *correction_input;
@@ -92,6 +100,10 @@ static guint prediction_delay_ms = 500;
 static gboolean popup_available;
 static gboolean correction_enabled = TRUE;
 static PinyinCorrector *corrector;
+static GQueue pending_learning = G_QUEUE_INIT;
+static GSubprocess *learning_process;
+static guint learning_idle;
+static guint learning_deadline;
 
 static const gchar *backend_path(void)
 {
@@ -101,6 +113,7 @@ static const gchar *backend_path(void)
 
 static void show_composition(AgentEngine *self);
 static void popup_selected(gboolean ai, guint index, gpointer data);
+static void append_json_string(GString *json, const gchar *text);
 
 static void clear_corrections(AgentEngine *self)
 {
@@ -129,6 +142,8 @@ static void clear_prediction(AgentEngine *self)
     g_clear_pointer(&self->prediction_payload, g_free);
     g_clear_pointer(&self->prediction_status, g_free);
     g_clear_pointer(&self->predictions, g_ptr_array_unref);
+    g_clear_pointer(&self->continuation_anchor, g_free);
+    self->fallback_predictions = FALSE;
 }
 
 static gboolean ensure_rime(AgentEngine *self)
@@ -145,7 +160,9 @@ static gboolean ensure_rime(AgentEngine *self)
 
 static void hide_ui(IBusEngine *engine)
 {
-    candidate_popup_hide(((AgentEngine *)engine)->popup);
+    AgentEngine *self = (AgentEngine *)engine;
+    self->fallback_predictions = FALSE;
+    candidate_popup_hide(self->popup);
     ibus_engine_update_preedit_text_with_mode(
         engine, ibus_text_new_from_string(""), 0, FALSE, IBUS_ENGINE_PREEDIT_CLEAR);
     ibus_engine_hide_lookup_table(engine);
@@ -212,6 +229,98 @@ static gchar *clean_text(const gchar *input, gboolean keep_lines)
     return g_string_free(text, FALSE);
 }
 
+static const gchar *raw_pinyin(AgentEngine *self)
+{
+    const gchar *input = self->rime ? rime->get_input(self->rime) : NULL;
+    return input ? input : "";
+}
+
+static gboolean prediction_field(AgentEngine *self)
+{
+    return self->focused && self->mode == NORMAL && !self->private_field && !self->terminal;
+}
+
+static void schedule_learning(void);
+
+static gboolean learning_timeout(gpointer unused)
+{
+    (void)unused;
+    learning_deadline = 0;
+    g_subprocess_force_exit(learning_process);
+    return G_SOURCE_REMOVE;
+}
+
+static void learning_finished(GObject *object, GAsyncResult *result, gpointer unused)
+{
+    (void)unused;
+    g_subprocess_communicate_utf8_finish(G_SUBPROCESS(object), result, NULL, NULL, NULL);
+    g_clear_handle_id(&learning_deadline, g_source_remove);
+    g_clear_object(&learning_process);
+    schedule_learning();
+}
+
+static gboolean start_learning(gpointer unused)
+{
+    (void)unused;
+    learning_idle = 0;
+    g_autofree gchar *payload = g_queue_pop_head(&pending_learning);
+    learning_process = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE |
+        G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE,
+        NULL, "/usr/bin/python3", backend_path(), "--learn", NULL);
+    if (!learning_process) {
+        g_queue_clear_full(&pending_learning, g_free);
+        return G_SOURCE_REMOVE;
+    }
+    learning_deadline = g_timeout_add_seconds(3, learning_timeout, NULL);
+    g_subprocess_communicate_utf8_async(learning_process, payload, NULL, learning_finished, NULL);
+    return G_SOURCE_REMOVE;
+}
+
+static void schedule_learning(void)
+{
+    if (!learning_idle && !learning_process && !g_queue_is_empty(&pending_learning))
+        learning_idle = g_idle_add(start_learning, NULL);
+}
+
+static void queue_learning(const gchar *pinyin, const gchar *context, const gchar *text)
+{
+    if (g_utf8_strlen(pinyin, -1) > PREDICTION_PINYIN_CHARS ||
+        g_utf8_strlen(text, -1) > PREDICTION_RESULT_CHARS ||
+        g_queue_get_length(&pending_learning) >= LEARNING_QUEUE_LIMIT)
+        return;
+    const gchar *p = text;
+    while (*p && g_unichar_get_script(g_utf8_get_char(p)) != G_UNICODE_SCRIPT_HAN)
+        p = g_utf8_next_char(p);
+    if (!*p)
+        return;
+
+    GString *payload = g_string_new("{\"pinyin\":");
+    append_json_string(payload, pinyin);
+    g_string_append(payload, ",\"context\":");
+    append_json_string(payload, context);
+    g_string_append(payload, ",\"text\":");
+    append_json_string(payload, text);
+    g_string_append_c(payload, '}');
+    g_queue_push_tail(&pending_learning, g_string_free(payload, FALSE));
+    schedule_learning();
+}
+
+static void commit_normal(AgentEngine *self, const gchar *text, const gchar *pinyin)
+{
+    ibus_engine_commit_text(IBUS_ENGINE(self), ibus_text_new_from_string(text));
+    if (!prediction_enabled || !prediction_field(self))
+        return;
+
+    g_autofree gchar *clean = clean_text(text, FALSE);
+    queue_learning(pinyin ? pinyin : "", self->recent_text->str, clean);
+    g_string_append(self->recent_text, clean);
+    glong excess = g_utf8_strlen(self->recent_text->str, -1) - PREDICTION_CONTEXT_CHARS;
+    if (excess > 0) {
+        const gchar *head = self->recent_text->str;
+        g_string_erase(self->recent_text, 0, g_utf8_offset_to_pointer(head, excess) - head);
+    }
+}
+
 static void append_question(AgentEngine *self, const gchar *text)
 {
     if (strlen(text) > QUESTION_LIMIT - self->question->len) {
@@ -221,7 +330,7 @@ static void append_question(AgentEngine *self, const gchar *text)
     g_string_append(self->question, text);
 }
 
-static void deliver_rime_commit(AgentEngine *self)
+static void deliver_rime_commit(AgentEngine *self, const gchar *pinyin)
 {
     RIME_STRUCT(RimeCommit, commit);
     if (!self->rime || !rime->get_commit(self->rime, &commit))
@@ -230,7 +339,7 @@ static void deliver_rime_commit(AgentEngine *self)
         if (self->mode == DRAFT)
             append_question(self, commit.text);
         else
-            ibus_engine_commit_text(IBUS_ENGINE(self), ibus_text_new_from_string(commit.text));
+            commit_normal(self, commit.text, pinyin);
     }
     rime->free_commit(&commit);
 }
@@ -315,7 +424,7 @@ static void prediction_finished(GObject *object, GAsyncResult *result, gpointer 
             for (gchar **line = lines; *line && self->predictions->len < 3; line++) {
                 g_autofree gchar *text = clean_text(*line, FALSE);
                 g_strstrip(text);
-                if (*text && g_utf8_strlen(text, -1) <= 40 &&
+                if (*text && g_utf8_strlen(text, -1) <= PREDICTION_RESULT_CHARS &&
                     !g_ptr_array_find_with_equal_func(self->predictions, text,
                                                       (GEqualFunc)g_str_equal, NULL))
                     g_ptr_array_add(self->predictions, g_steal_pointer(&text));
@@ -349,7 +458,7 @@ static gboolean start_prediction(gpointer data)
 {
     AgentEngine *self = data;
     self->prediction_delay = 0;
-    if (!self->focused || self->mode != NORMAL || self->private_field || self->terminal)
+    if (!prediction_field(self))
         return G_SOURCE_REMOVE;
     self->prediction_request = g_subprocess_new(
         G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE |
@@ -370,49 +479,70 @@ static gboolean start_prediction(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
-static void update_prediction(AgentEngine *self, const RimeContext *context)
+static gboolean continuing_prediction(AgentEngine *self)
 {
-    const gchar *input = self->rime ? rime->get_input(self->rime) : NULL;
-    if (self->mode != NORMAL || !input || !*input || context->menu.num_candidates <= 0) {
-        clear_prediction(self);
-        return;
-    }
-    if (!g_strcmp0(input, self->prediction_input))
-        return;
+    return self->prediction_input && !*self->prediction_input;
+}
+
+static void schedule_prediction(AgentEngine *self, const gchar *input,
+                                const RimeContext *context, const gchar *confirmed)
+{
     clear_prediction(self);
     self->prediction_input = g_strdup(input);
     if (!prediction_enabled) {
         self->prediction_status = g_strdup("AI 预测已关闭");
         return;
     }
-    if (self->terminal || self->private_field) {
+    if (!prediction_field(self)) {
         self->prediction_status = g_strdup("此输入框不启用 AI 预测");
         return;
     }
-    g_autofree gchar *default_config = g_build_filename(
-        g_get_user_config_dir(), "agent-ime", "config.json", NULL);
-    const gchar *config = g_getenv("AGENT_IME_CONFIG");
-    if (!g_file_test(config ? config : default_config, G_FILE_TEST_IS_REGULAR)) {
-        self->prediction_status = g_strdup("未配置 AI · 运行 agent-ime --configure");
-        return;
-    }
-    if (strlen(input) > 256) {
+    if (g_utf8_strlen(input, -1) > PREDICTION_PINYIN_CHARS) {
         self->prediction_status = g_strdup("拼音过长，请先选字");
         return;
     }
     GString *payload = g_string_new("{\"pinyin\":");
     append_json_string(payload, input);
-    g_string_append(payload, ",\"context\":\"\",\"candidates\":[");
-    for (gint i = 0; i < MIN(context->menu.num_candidates, 5); i++) {
-        if (i)
+    g_string_append(payload, ",\"context\":");
+    append_json_string(payload, self->recent_text->str);
+    g_string_append(payload, ",\"candidates\":[");
+    gint candidate_limit = context ? context->menu.num_candidates : 0;
+    for (gint i = 0, added = 0; i < candidate_limit && added < 5; i++) {
+        const gchar *raw = context->menu.candidates[i].text;
+        if (!raw || !g_utf8_validate(raw, -1, NULL))
+            continue;
+        g_autofree gchar *text = clean_text(raw, FALSE);
+        if (!*g_strstrip(text))
+            continue;
+        if (g_utf8_strlen(text, -1) > PREDICTION_CANDIDATE_CHARS)
+            *g_utf8_offset_to_pointer(text, PREDICTION_CANDIDATE_CHARS) = '\0';
+        if (added++)
             g_string_append_c(payload, ',');
-        append_json_string(payload, context->menu.candidates[i].text);
+        append_json_string(payload, text);
     }
     g_string_append(payload, "]}");
     self->prediction_payload = g_string_free(payload, FALSE);
-    self->prediction_status = g_strdup("稍候预测…");
-    self->prediction_delay = g_timeout_add_full(G_PRIORITY_DEFAULT, prediction_delay_ms,
-        start_prediction, g_object_ref(self), g_object_unref);
+    if (confirmed) {
+        self->continuation_anchor = g_strdup(confirmed);
+        start_prediction(self);
+    } else {
+        self->prediction_status = g_strdup("稍候预测…");
+        self->prediction_delay = g_timeout_add_full(G_PRIORITY_DEFAULT, prediction_delay_ms,
+            start_prediction, g_object_ref(self), g_object_unref);
+    }
+}
+
+static void update_prediction(AgentEngine *self, const RimeContext *context)
+{
+    const gchar *input = raw_pinyin(self);
+    if (!*input && continuing_prediction(self) && prediction_field(self))
+        return;
+    if (self->mode != NORMAL || !*input) {
+        clear_prediction(self);
+        return;
+    }
+    if (g_strcmp0(input, self->prediction_input))
+        schedule_prediction(self, input, context, NULL);
 }
 
 static void update_corrections(AgentEngine *self, const RimeContext *context)
@@ -438,6 +568,19 @@ static void update_corrections(AgentEngine *self, const RimeContext *context)
         ? MIN(MIN(2u, self->corrections->len), 9u - self->correction_base) : 0;
 }
 
+static void show_fallback_predictions(AgentEngine *self)
+{
+    IBusLookupTable *table = ibus_lookup_table_new(self->predictions->len, 0, FALSE, FALSE);
+    ibus_lookup_table_set_orientation(table, IBUS_ORIENTATION_HORIZONTAL);
+    for (guint i = 0; i < self->predictions->len; i++) {
+        ibus_lookup_table_append_candidate(table,
+            ibus_text_new_from_string(g_ptr_array_index(self->predictions, i)));
+        ibus_lookup_table_append_label(table, i == 0 ? ibus_text_new_from_string("Tab") :
+            ibus_text_new_from_printf("Alt+%u", i + 1));
+    }
+    ibus_engine_update_lookup_table(IBUS_ENGINE(self), table, TRUE);
+}
+
 static void show_rime_candidates(AgentEngine *self, const RimeContext *context)
 {
     IBusEngine *engine = IBUS_ENGINE(self);
@@ -445,10 +588,19 @@ static void show_rime_candidates(AgentEngine *self, const RimeContext *context)
     update_corrections(self, context);
     guint total = menu->num_candidates + self->correction_count;
     update_prediction(self, context);
+    guint prediction_count = self->predictions ? self->predictions->len : 0;
+    gboolean show_ai = prediction_count || self->prediction_request || self->prediction_delay ||
+        (prediction_enabled && prediction_field(self) && *raw_pinyin(self) && self->prediction_status);
+    self->fallback_predictions = FALSE;
     if (!self->popup) {
-        show_fallback_candidates(engine, context);
-        if (self->mode == NORMAL && menu->num_candidates > 0) {
-            g_autofree gchar *line = self->predictions && self->predictions->len
+        if (!total && prediction_count) {
+            self->fallback_predictions = TRUE;
+            show_fallback_predictions(self);
+        } else {
+            show_fallback_candidates(engine, context);
+        }
+        if (self->mode == NORMAL && (total || show_ai)) {
+            g_autofree gchar *line = prediction_count
                 ? g_strdup_printf("AI · Tab %s", (gchar *)g_ptr_array_index(self->predictions, 0))
                 : g_strdup(self->prediction_status ? self->prediction_status : "AI 预测已关闭");
             show_auxiliary(self, line);
@@ -458,7 +610,7 @@ static void show_rime_candidates(AgentEngine *self, const RimeContext *context)
         return;
     }
     ibus_engine_hide_lookup_table(engine);
-    if (!self->focused || !total) {
+    if (!self->focused || (!total && !show_ai)) {
         candidate_popup_hide(self->popup);
         return;
     }
@@ -492,7 +644,7 @@ static void show_rime_candidates(AgentEngine *self, const RimeContext *context)
             ? (guint)CLAMP(menu->highlighted_candidate_index, 0, menu->num_candidates - 1)
             : G_MAXUINT,
         self->predictions ? (const gchar *const *)self->predictions->pdata : NULL,
-        self->predictions ? self->predictions->len : 0, status,
+        prediction_count, status,
         menu->page_no > 0, menu->num_candidates > 0 && !menu->is_last_page);
 }
 
@@ -533,6 +685,9 @@ static void show_composition(AgentEngine *self)
     if (have_context) {
         show_rime_candidates(self, &context);
         rime->free_context(&context);
+    } else if (continuing_prediction(self) || *raw_pinyin(self)) {
+        RimeContext empty = {0};
+        show_rime_candidates(self, &empty);
     } else {
         clear_corrections(self);
         clear_prediction(self);
@@ -674,7 +829,7 @@ static void flush_rime_question(AgentEngine *self)
         rime->clear_composition(self->rime);
         append_question(self, raw);
     }
-    deliver_rime_commit(self);
+    deliver_rime_commit(self, NULL);
 }
 
 static void start_request(AgentEngine *self)
@@ -767,7 +922,7 @@ static void edit_draft(AgentEngine *self, guint keyval, guint state, guint modif
     } else {
         gboolean handled = ensure_rime(self) &&
             rime->process_key(self->rime, keyval, state & RIME_MODIFIERS);
-        deliver_rime_commit(self);
+        deliver_rime_commit(self, NULL);
         if (!handled && keyval == IBUS_KEY_BackSpace && self->question->len && !has_rime_input(self)) {
             const gchar *last = g_utf8_find_prev_char(self->question->str,
                                                       self->question->str + self->question->len);
@@ -794,11 +949,28 @@ static gboolean choose_correction(AgentEngine *self, guint index)
     PinyinCorrection *candidate = g_ptr_array_index(self->corrections,
                                                     index - self->correction_base);
     g_autofree gchar *text = g_strdup(candidate->text);
+    g_autofree gchar *pinyin = g_strdup(raw_pinyin(self));
     rime->clear_composition(self->rime);
     clear_corrections(self);
     clear_prediction(self);
     hide_ui(IBUS_ENGINE(self));
-    ibus_engine_commit_text(IBUS_ENGINE(self), ibus_text_new_from_string(text));
+    commit_normal(self, text, pinyin);
+    return TRUE;
+}
+
+static gboolean accept_prediction(AgentEngine *self, guint index)
+{
+    if (!prediction_field(self) || !self->predictions || index >= self->predictions->len ||
+        g_strcmp0(self->prediction_input, raw_pinyin(self)))
+        return FALSE;
+    g_autofree gchar *text = g_strdup(g_ptr_array_index(self->predictions, index));
+    g_autofree gchar *pinyin = g_strdup(self->prediction_input);
+    if (self->rime)
+        rime->clear_composition(self->rime);
+    clear_corrections(self);
+    hide_ui(IBUS_ENGINE(self));
+    commit_normal(self, text, pinyin);
+    schedule_prediction(self, "", NULL, text);
     return TRUE;
 }
 
@@ -809,12 +981,13 @@ static gboolean process_key(IBusEngine *engine, guint keyval, guint keycode, gui
     guint modifiers = state & SHORTCUT_MODIFIERS;
     gboolean release = state & IBUS_RELEASE_MASK;
     gboolean enter = keyval == IBUS_KEY_Return || keyval == IBUS_KEY_KP_Enter;
+    gboolean modifier_key = keyval >= IBUS_KEY_Shift_L && keyval <= IBUS_KEY_Hyper_R;
     if (self->prediction_key_guard == keyval) {
         if (release)
             self->prediction_key_guard = 0;
         return TRUE;
     }
-    if (!release)
+    if (!release && !modifier_key)
         self->prediction_key_guard = 0;
     if (self->enter_guard_until) {
         if (enter && release) {
@@ -842,15 +1015,20 @@ static gboolean process_key(IBusEngine *engine, guint keyval, guint keycode, gui
             self->prediction_key_guard = keyval;
             return TRUE;
         }
-        if (!release && self->predictions && self->predictions->len &&
-            ((!modifiers && keyval == IBUS_KEY_Tab) ||
-             (modifiers == IBUS_MOD1_MASK && keyval >= IBUS_KEY_1 && keyval <= IBUS_KEY_3))) {
+        gboolean choose_ai = (!modifiers && keyval == IBUS_KEY_Tab) ||
+            (modifiers == IBUS_MOD1_MASK && keyval >= IBUS_KEY_1 && keyval <= IBUS_KEY_3);
+        if (!release && choose_ai) {
             guint index = keyval == IBUS_KEY_Tab ? 0 : keyval - IBUS_KEY_1;
-            if (index < self->predictions->len) {
+            if (accept_prediction(self, index)) {
                 self->prediction_key_guard = keyval;
-                popup_selected(TRUE, index, self);
                 return TRUE;
             }
+        }
+        if (!release && !modifier_key && continuing_prediction(self)) {
+            clear_prediction(self);
+            hide_ui(engine);
+            if (!modifiers && keyval == IBUS_KEY_Escape)
+                return TRUE;
         }
         if (self->status) {
             set_status(self, NULL);
@@ -859,15 +1037,17 @@ static gboolean process_key(IBusEngine *engine, guint keyval, guint keycode, gui
         if (modifiers & (IBUS_MOD4_MASK | IBUS_SUPER_MASK | IBUS_HYPER_MASK | IBUS_META_MASK) ||
             !ensure_rime(self))
             return FALSE;
+        g_autofree gchar *pinyin = prediction_enabled && prediction_field(self)
+            ? g_strdup(raw_pinyin(self)) : NULL;
         gboolean handled = rime->process_key(self->rime, keyval, state & RIME_MODIFIERS);
-        deliver_rime_commit(self);
+        deliver_rime_commit(self, pinyin);
         show_composition(self);
         return handled;
     }
     if (release) {
         if (self->mode == DRAFT && self->rime) {
             rime->process_key(self->rime, keyval, state & RIME_MODIFIERS);
-            deliver_rime_commit(self);
+            deliver_rime_commit(self, NULL);
             show_composition(self);
         }
         return TRUE;
@@ -907,6 +1087,7 @@ static void reset(IBusEngine *engine)
 {
     AgentEngine *self = (AgentEngine *)engine;
     clear_mode(self);
+    g_string_truncate(self->recent_text, 0);
     clear_surrounding(self);
     hide_ui(engine);
 }
@@ -963,9 +1144,24 @@ static void set_surrounding_text(IBusEngine *engine, IBusText *text, guint curso
             selection = g_strndup(first, last - first);
     }
     guint hash = g_str_hash(value);
-    if (!self->knows_surrounding || self->cursor != cursor || self->anchor != anchor ||
-        self->surrounding_hash != hash || g_strcmp0(self->selection, selection))
+    gboolean changed = !self->knows_surrounding || self->cursor != cursor || self->anchor != anchor ||
+        self->surrounding_hash != hash || g_strcmp0(self->selection, selection);
+    if (changed) {
         self->context_revision++;
+        if (continuing_prediction(self)) {
+            const gchar *end = g_utf8_offset_to_pointer(value, cursor);
+            gsize expected = self->continuation_anchor ? strlen(self->continuation_anchor) : 0;
+            /* The first surrounding update may be the application applying our own commit. */
+            if (expected && cursor == anchor && (gsize)(end - value) >= expected &&
+                memcmp(end - expected, self->continuation_anchor, expected) == 0) {
+                g_clear_pointer(&self->continuation_anchor, g_free);
+            } else {
+                clear_prediction(self);
+                g_string_truncate(self->recent_text, 0);
+                hide_ui(engine);
+            }
+        }
+    }
     self->knows_surrounding = TRUE;
     self->cursor = cursor;
     self->anchor = anchor;
@@ -980,8 +1176,9 @@ static void navigate(IBusEngine *engine, gboolean forward)
     if (self->mode == PREVIEW) {
         page_preview(self, forward);
     } else if ((self->mode == NORMAL || self->mode == DRAFT) && self->rime) {
+        g_autofree gchar *pinyin = g_strdup(raw_pinyin(self));
         rime->process_key(self->rime, forward ? IBUS_KEY_Page_Down : IBUS_KEY_Page_Up, 0);
-        deliver_rime_commit(self);
+        deliver_rime_commit(self, pinyin);
         show_composition(self);
     }
 }
@@ -1000,23 +1197,17 @@ static void popup_selected(gboolean ai, guint index, gpointer data)
     if (!self->focused || self->private_field)
         return;
     if (ai) {
-        if (self->mode != NORMAL || !self->predictions || index >= self->predictions->len ||
-            g_strcmp0(self->prediction_input, rime->get_input(self->rime)))
-            return;
-        g_autofree gchar *text = g_strdup(g_ptr_array_index(self->predictions, index));
-        rime->clear_composition(self->rime);
-        clear_corrections(self);
-        clear_prediction(self);
-        hide_ui(IBUS_ENGINE(self));
-        ibus_engine_commit_text(IBUS_ENGINE(self), ibus_text_new_from_string(text));
+        accept_prediction(self, index);
     } else if (index == G_MAXUINT - 1 || index == G_MAXUINT) {
         navigate(IBUS_ENGINE(self), index == G_MAXUINT);
     } else if (choose_correction(self, index)) {
         return;
-    } else if ((self->mode == NORMAL || self->mode == DRAFT) && self->rime &&
-               rime->select_candidate_on_current_page(self->rime, index)) {
-        deliver_rime_commit(self);
-        show_composition(self);
+    } else if ((self->mode == NORMAL || self->mode == DRAFT) && self->rime) {
+        g_autofree gchar *pinyin = g_strdup(raw_pinyin(self));
+        if (rime->select_candidate_on_current_page(self->rime, index)) {
+            deliver_rime_commit(self, pinyin);
+            show_composition(self);
+        }
     }
 }
 
@@ -1024,7 +1215,7 @@ static void candidate_clicked(IBusEngine *engine, guint index, guint button, gui
 {
     (void)state;
     if (button == 1)
-        popup_selected(FALSE, index, engine);
+        popup_selected(((AgentEngine *)engine)->fallback_predictions, index, engine);
 }
 
 static void destroy(IBusObject *object)
@@ -1034,6 +1225,7 @@ static void destroy(IBusObject *object)
     clear_surrounding(self);
     candidate_popup_free(self->popup);
     g_string_free(self->question, TRUE);
+    g_string_free(self->recent_text, TRUE);
     if (self->rime)
         rime->destroy_session(self->rime);
     IBUS_OBJECT_CLASS(agent_engine_parent_class)->destroy(object);
@@ -1060,6 +1252,7 @@ static void agent_engine_class_init(AgentEngineClass *klass)
 static void agent_engine_init(AgentEngine *self)
 {
     self->question = g_string_new(NULL);
+    self->recent_text = g_string_new(NULL);
     if (popup_available)
         self->popup = candidate_popup_new(popup_selected, self);
 }
@@ -1127,7 +1320,7 @@ int main(int argc, char **argv)
     traits.user_data_dir = data_dir;
     traits.distribution_name = "Agent IME";
     traits.distribution_code_name = ENGINE_NAME;
-    traits.distribution_version = "0.1";
+    traits.distribution_version = "0.1.6";
     traits.app_name = "rime.agent-ime";
     traits.log_dir = data_dir;
     traits.min_log_level = 2;
@@ -1144,7 +1337,7 @@ int main(int argc, char **argv)
     if (acquired == IBUS_BUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) {
         if (register_component) {
             IBusComponent *component = ibus_component_new(BUS_NAME,
-                "Offline Pinyin with AI predictions", "0.1.3", "GPL-3.0-or-later",
+                "Offline Pinyin with AI predictions", "0.1.6", "GPL-3.0-or-later",
                 "hahaha797", "https://github.com/hahaha797/agent-ime", "", "");
             ibus_component_add_engine(component, ibus_engine_desc_new(ENGINE_NAME,
                 "智能建议拼音", "双行候选：普通拼音和 AI 预测", "zh_CN",
@@ -1163,6 +1356,13 @@ int main(int argc, char **argv)
     }
     g_object_unref(factory);
     g_object_unref(bus);
+    g_clear_handle_id(&learning_idle, g_source_remove);
+    g_clear_handle_id(&learning_deadline, g_source_remove);
+    if (learning_process) {
+        g_subprocess_force_exit(learning_process);
+        g_clear_object(&learning_process);
+    }
+    g_queue_clear_full(&pending_learning, g_free);
     pinyin_corrector_free(corrector);
     rime->finalize();
     return acquired == IBUS_BUS_REQUEST_NAME_REPLY_PRIMARY_OWNER ? 0 : 1;

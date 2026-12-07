@@ -263,13 +263,17 @@ void candidate_popup_update(CandidatePopup *popup,
         return;
     row_clear(popup->normal_row);
     row_clear(popup->ai_row);
+    gtk_widget_set_no_show_all(popup->normal_row, count == 0);
+    if (!count)
+        gtk_widget_hide(popup->normal_row);
     GdkRectangle area = workarea(popup);
     guint usable = MAX(160, area.width - 120);
     gint per_candidate = usable / MAX(1u, count);
     guint normal_chars = CLAMP((per_candidate - 22) / 16, 1, 20);
     guint prediction_chars = CLAMP((gint)(usable / MAX(1u, MIN(prediction_count, 3u))) / 16 - 2,
                                    1, 30);
-    add_tag(popup->normal_row, "候选", "row-tag");
+    if (count)
+        add_tag(popup->normal_row, "候选", "row-tag");
     for (guint i = 0; i < count; i++) {
         g_autofree gchar *text = g_strdup_printf("%s %s", labels && labels[i] ? labels[i] : "",
                                                 normal && normal[i] ? normal[i] : "");

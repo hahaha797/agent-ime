@@ -2,9 +2,13 @@
 
 面向 Ubuntu 22.04 Desktop（GNOME）的中文输入法。平时用 Rime 离线打拼音，遇到问题时按快捷键，让模型给出做法、理由和可直接使用的回复。结果在当前输入框附近预览，确认后再填入。
 
-已在 Ubuntu 22.04.5 的 GNOME X11 会话验证注册。拼音、建议预览、翻页和切换焦点后取消均通过隔离 IBus 测试，建议接口使用本地模拟服务验证。
+[v0.1.6 发布说明](https://github.com/hahaha797/agent-ime/releases/tag/v0.1.6) · [下载 Ubuntu 22.04 amd64 安装包](https://github.com/hahaha797/agent-ime/releases/download/v0.1.6/agent-ime_0.1.6_amd64.deb)
 
-## 本地双行候选版本（0.1.3）
+v0.1.6 修复了模型只返回与 Rime 普通候选相同的文字时，`Tab` 无推荐可选的问题。首次响应成功且筛选后没有可用项时，输入法会在剩余时间充足的情况下再请求一次。新推荐出现后可按 `Tab` 上屏。
+
+已在 Ubuntu 22.04.5 的 GNOME X11 会话验证输入源注册。隔离 IBus 测试使用本地模拟接口，覆盖长拼音、普通候选为空、预测重试和连续按 `Tab` 上屏。
+
+## 本地双行候选与连续预测
 
 候选窗跟随输入光标，显示在光标下方；靠近屏幕底部时自动移到上方，并适配 GNOME 缩放显示。候选窗分为两行：上行是 Rime 普通候选，使用数字键、空格或鼠标选字，`PgUp` / `PgDn` 翻页；下行是 AI 预测推荐。**AI 预测默认关闭**，下行显示「AI 预测已关闭」，不会因日常输入请求模型服务。
 
@@ -19,7 +23,11 @@
 enabled=false
 ```
 
-开启预测后，停止输入 500 毫秒才会请求模型，新输入和离开输入框会取消旧请求。`Tab` / `Alt+1` 选择第一项，`Alt+2` / `Alt+3` 选择其余推荐，也可鼠标点击。预测仅发送当前拼音和当前页前五个普通候选，不发送应用里的周围文本。密码、私密输入框和终端不启用预测。
+开启预测后，每次修改拼音都会重新计时，默认停顿 500 毫秒后发出请求。继续输入或离开输入框会取消旧请求。`Tab` / `Alt+1` 接受第一项，`Alt+2` / `Alt+3` 接受其余推荐，也可鼠标点击。接受一项后立即请求下一段，结果出现后可再次按 `Tab` 接受并继续。密码、PIN、私密输入框和终端禁用预测和历史记录。
+
+长串拼音和 Rime 普通候选为空时都可预测。每次请求支持最多 1024 个原始拼音字符，可附上当前页最多五项普通候选提示，每项截取到 240 个字符。每条 AI 推荐最多 120 个字符。预测使用本轮近期已上屏的片段作为上下文，接受推荐后的续写根据该上下文继续。
+
+本地向量检索会把相关的历史输入排到更前面。历史从启用预测后新上屏的文字开始积累，保存在 `$XDG_DATA_HOME/agent-ime/prediction-history.sqlite3`，默认位于 `~/.local/share/agent-ime/prediction-history.sqlite3`。历史库仅用于本机检索和排序。
 
 要启用预测，先运行 `agent-ime --configure`，再编辑 `~/.config/agent-ime/settings.ini` 并重新登录或重启 IBus：
 
@@ -29,7 +37,7 @@ enabled=true
 delay_ms=500
 ```
 
-改成 `enabled=false` 即关闭预测。双行窗口使用 GTK3，适用于本机 GNOME X11 会话。
+改成 `enabled=false` 并重启 IBus 即关闭预测。如需清空历史，可以在关闭预测后删除数据库及同目录下可能存在的 `prediction-history.sqlite3-journal`。双行窗口使用 GTK3，适用于本机 GNOME X11 会话。
 
 也可安装到当前用户目录。先安装下文的构建与词库依赖，在源码目录运行：
 
@@ -38,18 +46,16 @@ make
 /usr/bin/python3 install-user.py --activate
 ```
 
-程序位于 `~/.local/lib/agent-ime`，命令位于 `~/.local/bin/agent-ime`，IBus 组件位于 `~/.local/share/ibus/component/agent-ime.xml`。安装器会为 GNOME IBus 服务加入用户组件搜索路径，并重启 IBus。输入源名称是「智能建议拼音」，用 `Super+Space` 切换。
+程序位于 `~/.local/lib/agent-ime`，命令位于 `~/.local/bin/agent-ime`，IBus 组件位于 `~/.local/share/ibus/component/agent-ime.xml`。安装器会让 GNOME IBus 优先搜索用户组件，并重启服务。系统包和用户版同时存在时，输入源会从用户目录加载。输入源名称是「智能建议拼音」，用 `Super+Space` 切换。
 
 常规安装使用系统库和 `/usr/share/rime-data`。`build/runtime/usr` 是可选的本地依赖目录，不包含在仓库中；已有该目录时，安装器会复制其中的 Rime 数据与部分运行库。再次运行安装命令可更新程序并保留已有设置。
 
 ## 安装与启用
 
-amd64 `.deb` 可从发布页下载，也可按下文从源码构建。 [GitHub Releases](https://github.com/hahaha797/agent-ime/releases)
-
-在软件包所在目录运行以下命令。
+使用上方链接下载 amd64 `.deb`，也可以按下文从源码构建。在软件包所在目录运行以下命令。
 
 ```bash
-sudo apt install ./agent-ime_0.1.3_amd64.deb
+sudo apt install ./agent-ime_0.1.6_amd64.deb
 ```
 
 打开「设置 → 键盘 → 输入源」，在「中文（中国）」下添加「智能建议拼音」。用 `Super+Space` 切换输入源，输入拼音后按 `Space` 选字。

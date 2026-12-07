@@ -292,6 +292,18 @@ static void test_position_and_rows(void)
     assert_two_rows(window);
     assert_inside_workarea(window, &area);
 
+    /* A continuation can appear by itself after the previous suggestion is committed. */
+    const gchar *continuation[] = {"交付时间。"};
+    candidate_popup_update(popup, NULL, NULL, 0, G_MAXUINT, continuation, 1, NULL, FALSE, FALSE);
+    drain_events();
+    GtkWidget *rows = gtk_bin_get_child(GTK_BIN(window));
+    g_assert_false(gtk_widget_get_mapped(nth_child(rows, 0)));
+    GtkWidget *ai = nth_child(rows, 1);
+    g_assert_true(gtk_widget_get_mapped(ai));
+    GtkWidget *next = gtk_bin_get_child(GTK_BIN(nth_child(ai, 1)));
+    g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(next)), ==, "Tab  交付时间。");
+    g_assert_true(gtk_widget_has_focus(entry));
+
     candidate_popup_hide(popup);
     g_assert_false(gtk_widget_get_visible(window));
     candidate_popup_free(popup);

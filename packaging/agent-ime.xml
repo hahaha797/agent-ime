@@ -3,7 +3,7 @@
     <name>org.freedesktop.IBus.AgentIME</name>
     <description>Offline Pinyin with on-demand advice</description>
     <exec>/usr/lib/agent-ime/agent-ime</exec>
-    <version>0.1.3</version>
+    <version>0.1.6</version>
     <author>hahaha797</author>
     <license>GPL-3.0-or-later</license>
     <homepage>https://github.com/hahaha797/agent-ime</homepage>

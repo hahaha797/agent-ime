@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,8 @@ from xml.sax.saxutils import escape
 ROOT = Path(__file__).resolve().parent
 ENGINE = Path(os.environ.get("AGENT_IME_TEST_ENGINE", ROOT / "build/agent-ime")).resolve()
 RUNTIME = ROOT / "build/runtime/usr"
+LONG_PINYIN = "nihao" * 52
+LONG_PREDICTION = "你好" * 48 + "，这是完整的长输入预测。"
 
 
 class EngineTests(unittest.TestCase):
@@ -40,6 +43,15 @@ class EngineTests(unittest.TestCase):
     def test_prediction_acceptance_cancellation_and_sensitive_fields(self):
         self.run_session("enabled")
 
+    def test_prediction_continues_after_tab_and_learns_committed_text(self):
+        self.run_session("personalized")
+
+    def test_prediction_handles_long_pinyin_and_empty_rime_candidates(self):
+        self.run_session("long-input")
+
+    def test_prediction_retries_rime_duplicates_and_shows_novel_candidate(self):
+        self.run_session("duplicate-model")
+
     def test_local_correction_candidates_selection_and_cancellation(self):
         self.run_session("correction")
 
@@ -54,7 +66,7 @@ def session(scenario):
             (base / kind).mkdir()
         settings = base / "config/agent-ime"
         settings.mkdir()
-        if scenario == "enabled":
+        if scenario in ("enabled", "personalized", "long-input", "duplicate-model"):
             (settings / "settings.ini").write_text("[prediction]\nenabled=true\ndelay_ms=250\n")
         elif scenario == "correction-disabled":
             (settings / "settings.ini").write_text("[correction]\nenabled=false\n")
@@ -71,11 +83,27 @@ def session(scenario):
                 payload = json.loads(body["messages"][-1]["content"])
                 pinyin = payload["pinyin"]
                 with request_lock:
+                    first_pinyin = not any(item["pinyin"] == pinyin for item in requests)
                     requests.append(payload)
                 # Leave enough time to change composition or focus while a request runs.
-                time.sleep(0.8 if pinyin == "nihao" else 0.1)
-                predictions = ["你好吗？"] if pinyin == "nihaoma" else [
-                    "你好，最近怎么样？", "你好，很高兴认识你。"]
+                if scenario == "personalized" and not pinyin:
+                    time.sleep(0.35)
+                else:
+                    time.sleep(0.8 if pinyin == "nihao" else 0.1)
+                if scenario == "long-input":
+                    predictions = [LONG_PREDICTION] if pinyin == LONG_PINYIN else ["试试这样输入。"]
+                elif scenario == "duplicate-model":
+                    predictions = payload["candidates"][:2] if pinyin and first_pinyin else ["你好呀，今天方便聊聊吗？"]
+                elif scenario == "personalized":
+                    if not pinyin:
+                        predictions = ["交付时间。"] if payload["context"].endswith("确认一下") else ["请明天回复。"]
+                    elif pinyin == "nihao" and first_pinyin:
+                        predictions = ["你好，我想确认一下"]
+                    else:
+                        predictions = ["你好，模型的另一条建议"]
+                else:
+                    predictions = ["你好吗？"] if pinyin == "nihaoma" else [
+                        "你好，最近怎么样？", "你好，很高兴认识你。"]
                 raw = json.dumps({"choices": [{"message": {
                     "content": json.dumps(predictions, ensure_ascii=False)
                 }}]}, ensure_ascii=False).encode()
@@ -173,6 +201,7 @@ def session(scenario):
                 candidate_pages = []
                 latest_lookup = {"visible": False, "candidates": [], "labels": []}
                 preedit = {"visible": False, "text": ""}
+                auxiliary = {"visible": False, "text": ""}
 
                 def record_lookup(_context, table, visible):
                     candidates = [table.get_candidate(i).get_text()
@@ -195,6 +224,10 @@ def session(scenario):
                 context.connect("update-preedit-text", record_preedit)
                 context.connect("hide-preedit-text", lambda _context:
                                 preedit.update(visible=False))
+                context.connect("update-auxiliary-text", lambda _context, text, visible:
+                                auxiliary.update(visible=visible, text=text.get_text()))
+                context.connect("hide-auxiliary-text", lambda _context:
+                                auxiliary.update(visible=False))
                 context.focus_in()
                 context.set_engine("agent-ime")
                 wait_for(lambda: context.get_engine() and context.get_engine().get_name() == "agent-ime",
@@ -318,6 +351,110 @@ def session(scenario):
                         assert commits[before:] == [], f"Correction committed in {name} field"
                     assert request_count() == 0, "Local correction unexpectedly made an AI request"
                     print("PASS: local typo choices append after normal candidates; digits commit the full corrected text; changes, focus and privacy cancel old choices")
+                    return
+
+                if scenario == "duplicate-model":
+                    novel = "你好呀，今天方便聊聊吗？"
+                    type_pinyin("nihao")
+                    wait_for(lambda: auxiliary["visible"] and novel in auxiliary["text"],
+                             "The duplicate-only reply prevented a live AI candidate")
+                    with request_lock:
+                        assert len(requests) == 2 and requests[0] == requests[1], requests
+                        assert requests[0]["pinyin"] == "nihao" and requests[0]["candidates"], requests
+                    assert key(IBus.KEY_Tab)
+                    wait_for(lambda: commits == [novel], "Tab did not accept the distinct retry result")
+                    print("PASS: unchanged Pinyin retries a duplicate-only model reply once")
+                    return
+
+                if scenario == "long-input":
+                    type_pinyin(LONG_PINYIN)
+                    wait_for(lambda: any(r["pinyin"] == LONG_PINYIN for r in requests),
+                             "Prediction did not submit the complete long Pinyin composition")
+                    with request_lock:
+                        sent = next(r for r in requests if r["pinyin"] == LONG_PINYIN)
+                        assert all(len(item) <= 240 for item in sent["candidates"]), sent
+                    wait_for(lambda: auxiliary["visible"] and LONG_PREDICTION in auxiliary["text"],
+                             "Full long result did not reach the AI candidate row")
+                    assert key(IBus.KEY_Tab)
+                    wait_for(lambda: commits == [LONG_PREDICTION], "Tab truncated the long prediction")
+
+                    fresh()
+                    type_pinyin("vvvvvvvv")
+                    wait_for(lambda: any(r["pinyin"] == "vvvvvvvv" for r in requests),
+                             "An empty Rime menu prevented the AI request")
+                    with request_lock:
+                        assert next(r for r in requests if r["pinyin"] == "vvvvvvvv")["candidates"] == []
+                    wait_for(lambda: auxiliary["visible"] and "试试这样输入。" in auxiliary["text"],
+                             "No AI-only suggestion was displayed")
+                    assert key(IBus.KEY_Tab)
+                    wait_for(lambda: commits == [LONG_PREDICTION, "试试这样输入。"],
+                             "Tab did not select a prediction without Rime candidates")
+                    print("PASS: long Pinyin and empty Rime menus support full Tab commits")
+                    return
+
+                if scenario == "personalized":
+                    first = "你好，我想确认一下"
+                    second = "交付时间。"
+                    history = base / "data/agent-ime/prediction-history.sqlite3"
+                    existing_text = "应用原有的文字："
+
+                    def expect_top(text):
+                        wait_for(lambda: auxiliary["visible"] and text in auxiliary["text"],
+                                 f"AI first candidate did not become {text!r}: {auxiliary}")
+
+                    def report_surrounding(cursor=None):
+                        text = existing_text + "".join(commits)
+                        position = len(text) if cursor is None else cursor
+                        context.set_surrounding_text(IBus.Text.new_from_string(text), position, position)
+                        pump()
+
+                    report_surrounding()
+                    type_pinyin("zhongguo")
+                    key(IBus.KEY_space)
+                    wait_for(lambda: commits == ["中国"], "Ordinary Rime commit failed")
+                    report_surrounding()
+                    wait_for(history.is_file, "Ordinary confirmed typing did not create local history")
+                    assert stat.S_IMODE(history.stat().st_mode) == 0o600
+                    assert request_count() == 0, "Recording ordinary typing made a network request"
+
+                    type_pinyin("nihao")
+                    expect_top(first)
+                    assert context.process_key_event(IBus.KEY_Tab, 0, 0)
+                    wait_for(lambda: commits == ["中国", first], "Tab did not commit the prediction once")
+                    report_surrounding()
+                    expect_top(second)
+                    with request_lock:
+                        assert requests[-1] == {"pinyin": "", "candidates": [], "context": f"中国{first}"}
+
+                    # Holding the key must not accept the new suggestion as it arrives.
+                    context.process_key_event(IBus.KEY_Tab, 0, 0)
+                    pump()
+                    assert commits == ["中国", first], commits
+                    context.process_key_event(IBus.KEY_Tab, 0, IBus.ModifierType.RELEASE_MASK)
+                    key(IBus.KEY_Tab)
+                    wait_for(lambda: commits == ["中国", first, second], "Second explicit Tab did not commit")
+                    report_surrounding()
+                    expect_top("请明天回复。")
+                    report_surrounding(cursor=0)
+                    key(IBus.KEY_Tab)
+                    assert commits == ["中国", first, second], "Continuation survived a caret move"
+                    context.focus_out()
+                    pump(0.1)
+                    fresh()
+                    key(IBus.KEY_Tab)
+                    assert commits == ["中国", first, second], "Continuation survived focus-out"
+
+                    count = request_count()
+                    type_pinyin("nihao")
+                    wait_for(lambda: request_count() > count, "New composition did not request predictions")
+                    expect_top(first)  # The mock API now returns a different result.
+                    with request_lock:
+                        assert requests[-1]["context"] == "", "Context leaked across input focus"
+                        assert requests[-1]["pinyin"] == "nihao"
+                        assert first not in requests[-1]["candidates"], "Local history was sent to the model"
+                    assert key(IBus.KEY_Tab), "Tab did not accept the personalized candidate"
+                    assert not key(IBus.KEY_Tab), "Tab was trapped while no suggestion was available"
+                    print("PASS: ordinary typing is learned privately, each explicit Tab refreshes, and learned suggestions take priority")
                     return
 
                 type_pinyin("nihao")

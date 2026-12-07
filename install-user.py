@@ -39,7 +39,8 @@ def install():
     target = prefix / "lib/agent-ime"
     target.mkdir(parents=True, exist_ok=True)
     copy_atomic(repo / "build/agent-ime", target / "engine")
-    copy_atomic(repo / "backend.py", target / "backend.py")
+    for name in ("backend.py", "prediction_history.py"):
+        copy_atomic(repo / name, target / name)
     runtime = repo / "build/runtime/usr"
     libdir = target / "lib"
     libdir.mkdir(exist_ok=True)
@@ -65,10 +66,10 @@ def install():
     component.find("exec").text = shlex.quote(str(target / "run-engine"))
     component_path.parent.mkdir(parents=True, exist_ok=True)
     component.write(component_path, encoding="utf-8", xml_declaration=True)
-    # IBus 1.5 does not scan user component directories unless explicitly listed.
+    # Give the user's component precedence over a system package with the same engine name.
+    component_search_path = os.pathsep.join((str(component_path.parent), "/usr/share/ibus/component"))
     write(Path.home() / ".config/systemd/user/org.freedesktop.IBus.session.GNOME.service.d/agent-ime.conf",
-          '[Service]\nEnvironment="IBUS_COMPONENT_PATH=/usr/share/ibus/component:'
-          + str(component_path.parent) + '"\n')
+          f'[Service]\nEnvironment="IBUS_COMPONENT_PATH={component_search_path}"\n')
     settings = Path.home() / ".config/agent-ime/settings.ini"
     if not settings.exists():
         write(settings, "[prediction]\nenabled=false\ndelay_ms=500\n\n"
@@ -88,8 +89,7 @@ def install():
         cache = Path.home() / ".cache/ibus/bus/registry"
         if cache.exists() and not cache.with_suffix(".before-agent-ime").exists():
             shutil.copy2(cache, cache.with_suffix(".before-agent-ime"))
-        registry_env = dict(os.environ, IBUS_COMPONENT_PATH=
-                            "/usr/share/ibus/component:" + str(component_path.parent))
+        registry_env = dict(os.environ, IBUS_COMPONENT_PATH=component_search_path)
         subprocess.run(["ibus", "write-cache"], env=registry_env, check=True)
         subprocess.run(["systemctl", "--user", "restart", "org.freedesktop.IBus.session.GNOME.service"], check=True)
         sources = Gio.Settings.new("org.gnome.desktop.input-sources")

@@ -3,6 +3,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import tempfile
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import backend
+import prediction_history
 
 
 class AdviceTests(unittest.TestCase):
@@ -20,8 +22,10 @@ class AdviceTests(unittest.TestCase):
             "api_key": "test-key",
             "allow_insecure_http": True,
         }
+        data_home = tempfile.TemporaryDirectory()
+        self.addCleanup(data_home.cleanup)
         self.addCleanup(patch.stopall)
-        patch.dict(os.environ, {"AGENT_IME_API_KEY": ""}).start()
+        patch.dict(os.environ, {"AGENT_IME_API_KEY": "", "XDG_DATA_HOME": data_home.name}).start()
         http = patch("http.client.HTTPConnection").start()
         self.http = http
         self.connection = http.return_value
@@ -149,22 +153,90 @@ class AdviceTests(unittest.TestCase):
         self.assertLessEqual(request["max_tokens"], 400)
         self.assertEqual(request["messages"][0]["content"], backend.PREDICTION_PROMPT)
 
+    def test_prediction_accepts_long_pinyin_and_a_complete_long_candidate(self):
+        pinyin = "womenjintianxuyaoquerenxiangmupaiqi" * 9
+        text = "我们今天需要确认项目排期" * 9
+        payload = {"pinyin": pinyin, "candidates": [], "context": ""}
+        with patch.object(backend, "chat_completion", return_value=json.dumps([text])) as chat:
+            self.assertEqual(backend.get_predictions(payload, self.settings), [text])
+        self.assertGreater(len(pinyin), 256)
+        self.assertGreater(len(text), 40)
+        self.assertEqual(json.loads(chat.call_args.args[2]), payload)
+        self.assertEqual(chat.call_args.args[3], 896)
+
+        backend.learn_prediction({"pinyin": pinyin, "context": "", "text": text})
+        self.assertEqual(prediction_history.best_matches(pinyin, ""), [text])
+
+    def test_prediction_reports_empty_response_at_model_length_limit(self):
+        body = b'{"choices":[{"finish_reason":"length","message":{"content":null}}]}'
+        self.set_http_response("200 OK", body)
+        with self.assertRaisesRegex(backend.AdviceError, "预测回复达到模型长度限制"):
+            backend.get_predictions({"pinyin": "nihao", "candidates": [], "context": ""},
+                                    self.settings)
+        with self.assertRaisesRegex(backend.AdviceError, "没有返回可用的建议"):
+            backend.parse_advice(body)
+
     def test_prediction_filters_duplicates_control_characters_and_explanations(self):
         payload = {"pinyin": "nihao", "candidates": ["你好"], "context": ""}
         content = "```json\n" + json.dumps([
-            "你好", "  你好呀  ", "你好呀", "推荐：你好呀", "一" * 41,
+            "你好", "  你好呀  ", "你好呀", "推荐：你好呀", "一" * (backend.PREDICTION_TEXT_LIMIT + 1),
             "第一行\n第二行", "隐\u200b藏字符", 9, None, "你好吗", "你好啊", "第四项",
         ], ensure_ascii=False) + "\n```"
-        with patch.object(backend, "chat_completion", return_value=content):
+        with patch.object(backend, "chat_completion", return_value=content) as chat:
             self.assertEqual(backend.get_predictions(payload, self.settings),
                              ["你好呀", "你好吗", "你好啊"])
+        chat.assert_called_once()
+
+    def test_prediction_retries_when_every_model_candidate_duplicates_rime(self):
+        payload = {"pinyin": "nihao", "candidates": ["你好", "拟好"], "context": ""}
+        with (
+            patch.object(backend, "chat_completion", side_effect=[
+                '["你好", " 拟好 "]', '["你好", "你好，很高兴认识你！"]',
+            ]) as chat,
+            patch.object(backend, "monotonic", side_effect=[100.0, 101.0]),
+        ):
+            self.assertEqual(backend.get_predictions(payload, self.settings), ["你好，很高兴认识你！"])
+        first, second = chat.call_args_list
+        self.assertEqual(first.args[1], backend.PREDICTION_PROMPT)
+        self.assertEqual(second.args[1], backend.PREDICTION_RETRY_PROMPT)
+        self.assertEqual(first.args[2], second.args[2])
+        self.assertEqual(json.loads(second.args[2]), payload)
+        self.assertEqual(second.kwargs["timeout"], backend.TIMEOUT_SECONDS - 1)
+
+    def test_continuation_retries_when_model_only_echoes_context(self):
+        payload = {"pinyin": "", "candidates": [], "context": "我们今天先讨论排期"}
+        responses = ['["我们今天先讨论排期"]', '["，然后确认负责人。"]']
+        with patch.object(backend, "chat_completion", side_effect=responses) as chat:
+            self.assertEqual(backend.get_predictions(payload, self.settings), ["，然后确认负责人。"])
+        self.assertEqual(chat.call_count, 2)
+        self.assertEqual(json.loads(chat.call_args.args[2]), payload)
+
+    def test_prediction_retry_can_leave_initial_valid_empty_result(self):
+        payload = {"pinyin": "nihao", "candidates": [], "context": ""}
+        for retry in ('[]', backend.AdviceError("模型服务暂时限流"), TimeoutError()):
+            with (
+                self.subTest(retry=retry),
+                patch.object(backend, "chat_completion", side_effect=['[]', retry]) as chat,
+            ):
+                self.assertEqual(backend.get_predictions(payload, self.settings), [])
+                self.assertEqual(chat.call_count, 2)
+
+    def test_prediction_does_not_retry_without_enough_time(self):
+        payload = {"pinyin": "nihao", "candidates": [], "context": ""}
+        with (
+            patch.object(backend, "chat_completion", return_value='[]') as chat,
+            patch.object(backend, "monotonic", side_effect=[100.0, 112.0]),
+        ):
+            self.assertEqual(backend.get_predictions(payload, self.settings), [])
+        chat.assert_called_once()
 
     def test_invalid_prediction_payload_never_calls_service(self):
         valid = {"pinyin": "nihao", "candidates": ["你好"], "context": ""}
         invalid = [
             None, [], {}, {**valid, "extra": "x"},
             {**valid, "pinyin": " "}, {**valid, "pinyin": 1},
-            {**valid, "pinyin": "a" * 257}, {**valid, "pinyin": "ni\x00hao"},
+            {**valid, "pinyin": "a" * (backend.PINYIN_INPUT_LIMIT + 1)},
+            {**valid, "pinyin": "ni\x00hao"},
             {**valid, "candidates": "你好"}, {**valid, "candidates": [None]},
             {**valid, "candidates": [""]}, {**valid, "candidates": ["你好"] * 11},
             {**valid, "context": "x" * 1001}, {**valid, "context": ["x"]},
@@ -205,7 +277,7 @@ class AdviceTests(unittest.TestCase):
                 patch("signal.signal"), patch("signal.alarm"),
             ):
                 self.assertEqual(backend.main(), 0)
-            predict.assert_called_once_with(payload, self.settings)
+            predict.assert_called_once_with(payload)
             if lines:
                 self.assertEqual(output.getvalue().decode(), "你好呀\n你好吗")
             else:
@@ -222,6 +294,80 @@ class AdviceTests(unittest.TestCase):
         ):
             self.assertEqual(backend.main(), 1)
         self.assertIn("预测输入格式无效", errors.getvalue().decode())
+        self.http.assert_not_called()
+
+    def test_continuation_strips_echoes_and_preserves_word_boundaries(self):
+        payload = {"pinyin": "", "candidates": [], "context": "我们今天"}
+        content = json.dumps(["我们今天", "我们今天去开会。", "今天要复盘。", "天气不错。"],
+                             ensure_ascii=False)
+        with patch.object(backend, "chat_completion", return_value=content) as chat:
+            self.assertEqual(backend.get_predictions(payload, self.settings),
+                             ["去开会。", "要复盘。", "天气不错。"])
+        self.assertEqual(json.loads(chat.call_args.args[2]), payload)
+        self.assertEqual(backend.continuation_only("现在", "现在就出发，通知大家"), "现在")
+
+    def test_local_history_ranks_by_frequency_and_does_not_leave_device(self):
+        for text, frequency in [("今天下午开会", 3), ("今天下班很晚", 1), ("今天", 5)]:
+            for _ in range(frequency):
+                backend.learn_prediction({"pinyin": "Jin'Tian",
+                                          "context": "", "text": text})
+        backend.learn_prediction({"pinyin": "nihao", "context": "", "text": "你好呀"})
+        payload = {"pinyin": "jintian", "candidates": ["今天"], "context": ""}
+        with patch.object(backend, "chat_completion", return_value='["今天下午开会", "今天见面"]') as chat:
+            self.assertEqual(backend.get_predictions(payload, self.settings),
+                             ["今天下午开会", "今天下班很晚", "今天见面"])
+        self.assertEqual(json.loads(chat.call_args.args[2]), payload)
+        path = prediction_history.database_path()
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        with sqlite3.connect(path) as database:
+            frequency = database.execute("SELECT frequency FROM history WHERE text = ?",
+                                         ("今天下午开会",)).fetchone()[0]
+        self.assertEqual(frequency, 3)
+
+    def test_continuation_uses_matching_vector_and_copes_with_provider_failure(self):
+        backend.learn_prediction({"pinyin": "", "context": "今天下午准备开会讨论项目",
+                                  "text": "，先确认排期"})
+        backend.learn_prediction({"pinyin": "", "context": "晚上买了两斤西红柿",
+                                  "text": "，顺便买了鸡蛋"})
+        payload = {"pinyin": "", "candidates": [], "context": "明天下午准备开会讨论项目"}
+        for error in (backend.AdviceError("本机离线"), TimeoutError()):
+            with patch.object(backend, "chat_completion", side_effect=error):
+                self.assertEqual(backend.get_predictions(payload, self.settings), ["，先确认排期"])
+
+    def test_corrupt_history_does_not_disable_remote_predictions(self):
+        path = prediction_history.database_path()
+        path.parent.mkdir()
+        path.write_bytes(b"not a SQLite database")
+        path.chmod(0o600)
+        payload = {"pinyin": "nihao", "candidates": [], "context": ""}
+        with patch.object(backend, "chat_completion", return_value='["你好呀"]'):
+            self.assertEqual(backend.get_predictions(payload, self.settings), ["你好呀"])
+
+    def test_history_prunes_old_entries(self):
+        with patch.object(prediction_history, "ENTRY_LIMIT", 2):
+            for pinyin, text in [("nihao", "你好呀"), ("xiexie", "谢谢你"), ("zaijian", "下次见")]:
+                backend.learn_prediction({"pinyin": pinyin, "context": "", "text": text})
+            self.assertEqual(prediction_history.best_matches("nihao", ""), [])
+            self.assertEqual(prediction_history.best_matches("zaijian", ""), ["下次见"])
+
+    def test_learn_cli_is_local_and_invalid_input_creates_no_database(self):
+        payload = {"pinyin": "nihao", "context": "", "text": "你好呀"}
+        for data, code in (({**payload, "text": "坏\x00数据"}, 1), (payload, 0)):
+            output = BytesIO()
+            errors = BytesIO()
+            with (
+                patch("sys.argv", ["agent-ime", "--learn"]),
+                patch("sys.stdin", SimpleNamespace(buffer=BytesIO(json.dumps(data).encode()))),
+                patch("sys.stdout", SimpleNamespace(buffer=output)),
+                patch("sys.stderr", SimpleNamespace(buffer=errors)),
+                patch.object(backend, "read_config") as read_config,
+                patch("signal.signal"), patch("signal.alarm"),
+            ):
+                self.assertEqual(backend.main(), code)
+            read_config.assert_not_called()
+            self.assertEqual(output.getvalue(), b"")
+            self.assertEqual(prediction_history.database_path().exists(), code == 0)
+        self.assertEqual(prediction_history.best_matches("nihao", ""), ["你好呀"])
         self.http.assert_not_called()
 
 
