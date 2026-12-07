@@ -77,7 +77,8 @@ def install():
     settings = Path.home() / ".config/agent-ime/settings.ini"
     if not settings.exists():
         write(settings, "[prediction]\nenabled=false\ndelay_ms=500\n\n"
-              "[correction]\nenabled=true\n\n[ibus]\nshortcut=Control+Alt+j\n")
+              "[correction]\nenabled=true\n\n[input]\nmode=chinese\n\n"
+              "[ibus]\nshortcut=Control+Alt+j\n")
     for name in ("README.md", "README.en.md", "LICENSE"):
         copy_atomic(repo / name, target / name)
     (target / "docs").mkdir(exist_ok=True)

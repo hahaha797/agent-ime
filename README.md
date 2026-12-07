@@ -1,6 +1,6 @@
 # 小灯输入法（Xiaodeng IME）
 
-[English](README.en.md) · [下载 Ubuntu 22.04 amd64 安装包](https://github.com/hahaha797/agent-ime/releases/download/v0.1.9/agent-ime_0.1.9_amd64.deb) · [v0.1.9 发布说明](https://github.com/hahaha797/agent-ime/releases/tag/v0.1.9)
+[English](README.en.md) · [最近正式版 v0.1.9 安装包](https://github.com/hahaha797/agent-ime/releases/download/v0.1.9/agent-ime_0.1.9_amd64.deb) · [v0.1.9 发布说明](https://github.com/hahaha797/agent-ime/releases/tag/v0.1.9)
 
 小灯是 Ubuntu 桌面上的中文输入法，使用 IBus 和 Rime 提供离线拼音、候选和本地纠错。可选的 AI 预测支持连续按 `Tab` 续写，也可以在输入框里主动请求写作建议。框选截图后可直接粘贴图片，还可以录制屏幕或窗口。
 
@@ -27,6 +27,21 @@ sudo apt install ./agent-ime_0.1.9_amd64.deb
 | 开始或停止录屏 | `Ctrl+Alt+R` 或 `agent-ime --record` |
 
 输入法快捷键在小灯输入法激活且编辑框聚焦时生效。终端命令可在当前 GNOME 会话中单独运行。
+
+## 中英文输入（源码构建 v0.1.10）
+
+单按左、右 `Shift`，或按 `Ctrl+Space`，即可切换中英文。也可以点击输入法菜单中的「中文输入 / 英文输入」切换。状态显示为「中 / EN」。`Shift` 与字母等其他按键组合时照常输入大写，不触发切换。
+
+英文模式直接输入英文字母、数字和英文标点，空格、Tab、回车及应用快捷键照常使用；中文候选、本地纠错和中文 AI 自动预测暂停。切回中文后按已有设置恢复。切换时若有未上屏拼音，会按原始拼音上屏，避免丢失输入。英文模式下仍可主动使用写作建议和截图、录屏快捷键。
+
+默认以中文启动；若希望启动时使用英文，可在 `~/.config/agent-ime/settings.ini` 中设置，然后重启 IBus：
+
+```ini
+[input]
+mode=english
+```
+
+改成 `mode=chinese` 可恢复默认中文。源码构建安装方法见下文。
 
 ## 截图与录屏
 

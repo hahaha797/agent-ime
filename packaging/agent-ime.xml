@@ -3,7 +3,7 @@
     <name>org.freedesktop.IBus.AgentIME</name>
     <description>Xiaodeng IME with offline Pinyin and AI suggestions</description>
     <exec>/usr/lib/agent-ime/agent-ime</exec>
-    <version>0.1.9</version>
+    <version>0.1.10</version>
     <author>hahaha797</author>
     <license>GPL-3.0-or-later</license>
     <homepage>https://github.com/hahaha797/agent-ime</homepage>
@@ -12,7 +12,7 @@
         <engine>
             <name>agent-ime</name>
             <longname>小灯输入法</longname>
-            <description>离线拼音和智能建议</description>
+            <description>中英文输入、离线拼音纠错和智能建议</description>
             <language>zh_CN</language>
             <icon>ibus-keyboard</icon>
             <layout>default</layout>

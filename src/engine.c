@@ -53,6 +53,10 @@ typedef struct {
     guint purpose;
     guint hints;
     guint capture_keys_down;
+    gboolean english;
+    guint shift_key;
+    gboolean shift_used;
+    gint64 shift_pressed_at;
 
     gboolean knows_surrounding;
     guint anchor;
@@ -111,6 +115,7 @@ static gboolean prediction_enabled = FALSE;
 static guint prediction_delay_ms = 500;
 static gboolean popup_available;
 static gboolean correction_enabled = TRUE;
+static gboolean initial_english;
 static PinyinCorrector *corrector;
 static GQueue pending_learning = G_QUEUE_INIT;
 static GSubprocess *learning_process;
@@ -126,6 +131,30 @@ static const gchar *backend_path(void)
 static void show_composition(AgentEngine *self);
 static void popup_selected(gboolean ai, guint index, gpointer data);
 static void append_json_string(GString *json, const gchar *text);
+
+static void clear_shift(AgentEngine *self)
+{
+    self->shift_key = 0;
+    self->shift_used = FALSE;
+    self->shift_pressed_at = 0;
+}
+
+static IBusProperty *input_mode_property(AgentEngine *self)
+{
+    IBusProperty *property = ibus_property_new("InputMode", PROP_TYPE_NORMAL,
+        ibus_text_new_from_string(self->english ? "英文输入" : "中文输入"), "",
+        ibus_text_new_from_string("单按 Shift 或 Ctrl+空格切换中英文"),
+        TRUE, TRUE, PROP_STATE_UNCHECKED, NULL);
+    ibus_property_set_symbol(property, ibus_text_new_from_string(self->english ? "EN" : "中"));
+    return property;
+}
+
+static void register_input_mode(AgentEngine *self)
+{
+    IBusPropList *properties = ibus_prop_list_new();
+    ibus_prop_list_append(properties, input_mode_property(self));
+    ibus_engine_register_properties(IBUS_ENGINE(self), properties);
+}
 
 static void clear_corrections(AgentEngine *self)
 {
@@ -166,6 +195,8 @@ static gboolean ensure_rime(AgentEngine *self)
             rime->destroy_session(self->rime);
             self->rime = 0;
         }
+        if (self->rime)
+            rime->set_option(self->rime, "ascii_mode", self->english);
     }
     return self->rime != 0;
 }
@@ -253,6 +284,7 @@ static void clear_request(AgentEngine *self)
 
 static void clear_mode(AgentEngine *self)
 {
+    clear_shift(self);
     clear_corrections(self);
     clear_prediction(self);
     clear_request(self);
@@ -262,8 +294,68 @@ static void clear_mode(AgentEngine *self)
     g_clear_pointer(&self->status, g_free);
     g_clear_pointer(&self->preview, g_ptr_array_unref);
     g_clear_pointer(&self->insertion, g_free);
-    if (self->rime)
+    if (self->rime) {
         rime->clear_composition(self->rime);
+        rime->set_option(self->rime, "ascii_mode", self->english);
+    }
+}
+
+static void set_english(AgentEngine *self, gboolean english)
+{
+    /* Preserve unconfirmed typing as typed, rather than choosing a Chinese
+     * candidate or passing a mode change through the learning pipeline. */
+    const gchar *input = self->rime ? rime->get_input(self->rime) : NULL;
+    g_autofree gchar *pending = g_strdup(input ? input : "");
+    clear_mode(self);
+    g_string_truncate(self->recent_text, 0);
+    self->english = english;
+    if (self->rime)
+        rime->set_option(self->rime, "ascii_mode", english);
+    hide_ui(IBUS_ENGINE(self));
+    if (*pending)
+        ibus_engine_commit_text(IBUS_ENGINE(self), ibus_text_new_from_string(pending));
+    ibus_engine_update_property(IBUS_ENGINE(self), input_mode_property(self));
+}
+
+static gboolean language_key(AgentEngine *self, guint keyval, guint modifiers,
+                             gboolean release, gboolean *handled)
+{
+    *handled = FALSE;
+    if (self->mode != NORMAL || !self->focused)
+        return FALSE;
+    gboolean shift = keyval == IBUS_KEY_Shift_L || keyval == IBUS_KEY_Shift_R;
+    if (self->shift_key && keyval != self->shift_key)
+        self->shift_used = TRUE;
+    if (shift) {
+        if (!release && !self->shift_key) {
+            self->shift_key = keyval;
+            self->shift_used = (modifiers & ~IBUS_SHIFT_MASK) != 0;
+            self->shift_pressed_at = g_get_monotonic_time();
+        } else if (release && self->shift_key == keyval) {
+            gboolean toggle = !self->shift_used && !(modifiers & ~IBUS_SHIFT_MASK) &&
+                g_get_monotonic_time() - self->shift_pressed_at <= 500 * G_TIME_SPAN_MILLISECOND;
+            clear_shift(self);
+            if (toggle) {
+                set_english(self, !self->english);
+                *handled = TRUE;
+            }
+        }
+        /* Rime's two Shift keys have different switching behavior. Handle
+         * neither there, including the release after an uppercase chord. */
+        return TRUE;
+    }
+    if (!release && modifiers == IBUS_CONTROL_MASK && keyval == IBUS_KEY_space) {
+        set_english(self, !self->english);
+        self->prediction_key_guard = keyval;
+        *handled = TRUE;
+        return TRUE;
+    }
+    if (keyval == IBUS_KEY_Caps_Lock) {
+        if (!release && !self->english)
+            set_english(self, TRUE);
+        return TRUE; /* Let the application retain normal Caps Lock state. */
+    }
+    return FALSE;
 }
 
 static void clear_surrounding(AgentEngine *self)
@@ -297,7 +389,8 @@ static const gchar *raw_pinyin(AgentEngine *self)
 
 static gboolean prediction_field(AgentEngine *self)
 {
-    return self->focused && self->mode == NORMAL && !self->private_field && !self->terminal;
+    return self->focused && self->mode == NORMAL && !self->english &&
+        !self->private_field && !self->terminal;
 }
 
 static void schedule_learning(void);
@@ -610,7 +703,7 @@ static void update_corrections(AgentEngine *self, const RimeContext *context)
     const RimeMenu *menu = &context->menu;
     const gchar *input = self->rime ? rime->get_input(self->rime) : NULL;
     self->correction_count = 0;
-    if (!correction_enabled || !corrector || self->mode != NORMAL || !self->focused ||
+    if (!correction_enabled || !corrector || self->english || self->mode != NORMAL || !self->focused ||
         self->private_field || self->terminal || !input || !*input ||
         context->composition.sel_start > 0 || rime->get_caret_pos(self->rime) != strlen(input)) {
         clear_corrections(self);
@@ -725,6 +818,12 @@ static void show_draft(AgentEngine *self, const gchar *composition)
 static void show_composition(AgentEngine *self)
 {
     IBusEngine *engine = IBUS_ENGINE(self);
+    if (self->mode == NORMAL && self->english) {
+        clear_corrections(self);
+        clear_prediction(self);
+        hide_ui(engine);
+        return;
+    }
     RIME_STRUCT(RimeContext, context);
     gboolean have_context = self->rime && rime->get_context(self->rime, &context);
     const gchar *preedit = have_context && context.composition.preedit
@@ -1063,6 +1162,10 @@ static gboolean process_key(IBusEngine *engine, guint keyval, guint keycode, gui
     if (state & IBUS_FORWARD_MASK || self->private_field)
         return FALSE;
 
+    gboolean language_handled;
+    if (language_key(self, keyval, modifiers, release, &language_handled))
+        return language_handled;
+
     guint lower_key = ibus_keyval_to_lower(keyval);
     if (modifiers == shortcut_modifiers && lower_key == shortcut_key && self->focused &&
         !self->terminal) {
@@ -1073,6 +1176,8 @@ static gboolean process_key(IBusEngine *engine, guint keyval, guint keycode, gui
     if (handle_capture_key(self, lower_key, modifiers, release))
         return TRUE;
     if (self->mode == NORMAL) {
+        if (self->english)
+            return FALSE;
         if (!release && !modifiers && keyval >= IBUS_KEY_1 && keyval <= IBUS_KEY_9 &&
             choose_correction(self, keyval - IBUS_KEY_1)) {
             self->prediction_key_guard = keyval;
@@ -1104,6 +1209,8 @@ static gboolean process_key(IBusEngine *engine, guint keyval, guint keycode, gui
             ? g_strdup(raw_pinyin(self)) : NULL;
         gboolean handled = rime->process_key(self->rime, keyval, state & RIME_MODIFIERS);
         deliver_rime_commit(self, pinyin);
+        if (rime->get_option(self->rime, "ascii_mode") != self->english)
+            set_english(self, rime->get_option(self->rime, "ascii_mode"));
         show_composition(self);
         return handled;
     }
@@ -1143,6 +1250,8 @@ static void focus_in(IBusEngine *engine)
     self->enter_guard_until = 0;
     self->prediction_key_guard = 0;
     self->capture_keys_down = 0;
+    clear_shift(self);
+    register_input_mode(self);
     if (!self->private_field && !self->terminal)
         ibus_engine_get_surrounding_text(engine, NULL, NULL, NULL);
 }
@@ -1169,6 +1278,7 @@ static void focus_out(IBusEngine *engine)
 static void enable(IBusEngine *engine)
 {
     AgentEngine *self = (AgentEngine *)engine;
+    register_input_mode(self);
     if (!self->private_field && !self->terminal)
         ibus_engine_get_surrounding_text(engine, NULL, NULL, NULL);
 }
@@ -1283,6 +1393,14 @@ static void candidate_clicked(IBusEngine *engine, guint index, guint button, gui
         popup_selected(((AgentEngine *)engine)->fallback_predictions, index, engine);
 }
 
+static void property_activate(IBusEngine *engine, const gchar *name, guint state)
+{
+    (void)state;
+    AgentEngine *self = (AgentEngine *)engine;
+    if (!strcmp(name, "InputMode") && self->focused && !self->private_field && self->mode == NORMAL)
+        set_english(self, !self->english);
+}
+
 static void destroy(IBusObject *object)
 {
     AgentEngine *self = (AgentEngine *)object;
@@ -1312,12 +1430,14 @@ static void agent_engine_class_init(AgentEngineClass *klass)
     engine->page_up = page_up;
     engine->page_down = page_down;
     engine->candidate_clicked = candidate_clicked;
+    engine->property_activate = property_activate;
 }
 
 static void agent_engine_init(AgentEngine *self)
 {
     self->question = g_string_new(NULL);
     self->recent_text = g_string_new(NULL);
+    self->english = initial_english;
     if (popup_available)
         self->popup = candidate_popup_new(popup_selected, self);
 }
@@ -1349,6 +1469,8 @@ static void load_shortcut(void)
     g_autoptr(GKeyFile) settings = g_key_file_new();
     if (!g_key_file_load_from_file(settings, path, G_KEY_FILE_NONE, NULL))
         return;
+    g_autofree gchar *input_mode = g_key_file_get_string(settings, "input", "mode", NULL);
+    initial_english = input_mode && !g_ascii_strcasecmp(input_mode, "english");
     prediction_enabled = g_key_file_get_boolean(settings, "prediction", "enabled", NULL);
     if (g_key_file_has_key(settings, "correction", "enabled", NULL))
         correction_enabled = g_key_file_get_boolean(settings, "correction", "enabled", NULL);
@@ -1402,7 +1524,7 @@ int main(int argc, char **argv)
     traits.user_data_dir = data_dir;
     traits.distribution_name = "小灯输入法";
     traits.distribution_code_name = ENGINE_NAME;
-    traits.distribution_version = "0.1.9";
+    traits.distribution_version = "0.1.10";
     traits.app_name = "rime.agent-ime";
     traits.log_dir = data_dir;
     traits.min_log_level = 2;
@@ -1419,10 +1541,10 @@ int main(int argc, char **argv)
     if (acquired == IBUS_BUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) {
         if (register_component) {
             IBusComponent *component = ibus_component_new(BUS_NAME,
-                "Xiaodeng IME with offline Pinyin and AI suggestions", "0.1.9", "GPL-3.0-or-later",
+                "Xiaodeng IME with Chinese and English input", "0.1.10", "GPL-3.0-or-later",
                 "hahaha797", "https://github.com/hahaha797/agent-ime", "", "");
             ibus_component_add_engine(component, ibus_engine_desc_new(ENGINE_NAME,
-                "小灯输入法", "离线拼音和智能建议", "zh_CN",
+                "小灯输入法", "中英文输入、离线拼音纠错和智能建议", "zh_CN",
                 "GPL-3.0-or-later", "hahaha797", "ibus-keyboard", "default"));
             gboolean registered = ibus_bus_register_component(bus, component);
             g_object_unref(component);

@@ -61,6 +61,12 @@ class EngineTests(unittest.TestCase):
     def test_local_correction_can_be_disabled(self):
         self.run_session("correction-disabled")
 
+    def test_english_mode_switching_passthrough_and_shift_guards(self):
+        self.run_session("english")
+
+    def test_english_mode_can_be_selected_at_startup(self):
+        self.run_session("english-startup")
+
 
 def session(scenario):
     with tempfile.TemporaryDirectory(prefix="agent-ime-test-") as directory:
@@ -69,8 +75,11 @@ def session(scenario):
             (base / kind).mkdir()
         settings = base / "config/agent-ime"
         settings.mkdir()
-        if scenario in ("enabled", "personalized", "long-input", "duplicate-model"):
+        if scenario in ("enabled", "personalized", "long-input", "duplicate-model", "english"):
             (settings / "settings.ini").write_text("[prediction]\nenabled=true\ndelay_ms=250\n")
+        elif scenario == "english-startup":
+            (settings / "settings.ini").write_text(
+                "[input]\nmode=english\n\n[prediction]\nenabled=true\ndelay_ms=250\n")
         elif scenario == "correction-disabled":
             (settings / "settings.ini").write_text("[correction]\nenabled=false\n")
 
@@ -167,7 +176,7 @@ def session(scenario):
         import gi
         gi.require_version("IBus", "1.0")
         gi.require_version("Gtk", "3.0")
-        from gi.repository import GLib, IBus, Gtk
+        from gi.repository import Gio, GLib, IBus, Gtk
 
         # A headless fallback exercises signals without opening windows on the desktop.
         assert not Gtk.init_check()[0]
@@ -218,6 +227,8 @@ def session(scenario):
                 latest_lookup = {"visible": False, "candidates": [], "labels": []}
                 preedit = {"visible": False, "text": ""}
                 auxiliary = {"visible": False, "text": ""}
+                mode_property = {"label": "", "symbol": ""}
+                mode_updates = []
 
                 def record_lookup(_context, table, visible):
                     candidates = [table.get_candidate(i).get_text()
@@ -233,6 +244,19 @@ def session(scenario):
                 def record_preedit(_context, text, _cursor, visible):
                     preedit.update(visible=visible, text=text.get_text())
 
+                def record_property(_context, prop):
+                    if prop.get_key() == "InputMode":
+                        label, symbol = prop.get_label(), prop.get_symbol()
+                        mode_property.update(label=label.get_text() if label else "",
+                                             symbol=symbol.get_text() if symbol else "")
+                        mode_updates.append(dict(mode_property))
+
+                def record_properties(_context, properties):
+                    index = 0
+                    while properties.get(index) is not None:
+                        record_property(_context, properties.get(index))
+                        index += 1
+
                 context.connect("commit-text", lambda _context, text: commits.append(text.get_text()))
                 context.connect("update-lookup-table", record_lookup)
                 context.connect("hide-lookup-table", lambda _context:
@@ -244,6 +268,28 @@ def session(scenario):
                                 auxiliary.update(visible=visible, text=text.get_text()))
                 context.connect("hide-auxiliary-text", lambda _context:
                                 auxiliary.update(visible=False))
+                context.connect("register-properties", record_properties)
+                context.connect("update-property", record_property)
+                if scenario in ("english", "english-startup"):
+                    # IBus routes property notifications to its panel; a headless
+                    # InputContext does not necessarily receive those signals.
+                    # Observe the engine's public D-Bus property signals directly.
+                    def engine_property_signal(_connection, _sender, _path, _interface,
+                                               signal, parameters, *_unused):
+                        serialized = parameters.get_child_value(0)
+                        if serialized.get_type_string() == "v":
+                            serialized = serialized.get_variant()
+                        value = IBus.Serializable.deserialize_object(serialized)
+                        if signal == "RegisterProperties":
+                            record_properties(context, value)
+                        else:
+                            record_property(context, value)
+
+                    for signal in ("RegisterProperties", "UpdateProperty"):
+                        bus.get_connection().signal_subscribe(
+                            "org.freedesktop.IBus.AgentIME", "org.freedesktop.IBus.Engine",
+                            signal, None, None, Gio.DBusSignalFlags.NONE, engine_property_signal,
+                        )
                 context.focus_in()
                 context.set_engine("agent-ime")
                 wait_for(lambda: context.get_engine() and context.get_engine().get_name() == "agent-ime",
@@ -286,6 +332,152 @@ def session(scenario):
                     number = int(digits[0])
                     assert number == index + 1 and number <= 9, latest_lookup
                     return ord(str(number))
+
+                if scenario in ("english", "english-startup"):
+                    shift = IBus.ModifierType.SHIFT_MASK
+                    release = IBus.ModifierType.RELEASE_MASK
+                    control = IBus.ModifierType.CONTROL_MASK
+
+                    def current_mode():
+                        return mode_property["symbol"] or mode_property["label"]
+
+                    def expect_mode(expected):
+                        wait_for(lambda: current_mode() == expected,
+                                 f"InputMode property did not become {expected!r}: {mode_property}")
+
+                    def shift_tap(which=IBus.KEY_Shift_L):
+                        context.process_key_event(which, 0, 0)
+                        pump(0.02)
+                        context.process_key_event(which, 0, shift | release)
+                        pump(0.05)
+
+                    def set_mode(expected):
+                        if current_mode() != expected:
+                            key(IBus.KEY_space, control)
+                        expect_mode(expected)
+
+                    def native_text(text):
+                        for char in text:
+                            value = {"\t": IBus.KEY_Tab, "\n": IBus.KEY_Return}.get(char, ord(char))
+                            modifiers = shift if char.isupper() else 0
+                            before = len(commits)
+                            handled = key(value, modifiers)
+                            emitted = commits[before:]
+                            if handled:
+                                assert emitted == [char], f"English key {char!r} was swallowed or changed: {emitted}"
+                            else:
+                                assert not emitted, f"English key {char!r} was both passed and committed: {emitted}"
+                            assert current_mode() == "EN", mode_property
+                            assert not latest_lookup["visible"], latest_lookup
+                            assert not preedit["visible"], preedit
+
+                    expect_mode("EN" if scenario == "english-startup" else "中")
+                    if scenario == "english-startup":
+                        native_text("Hello, nihao! 123\t\n")
+                        pump(0.4)
+                        assert request_count() == 0, "English startup made a Chinese AI request"
+                        set_mode("中")
+                        before = len(commits)
+                        type_pinyin("nihao")
+                        key(IBus.KEY_space)
+                        wait_for(lambda: len(commits) > before, "Chinese input did not resume from English startup")
+                        assert commits[before:] == ["你好"], commits[before:]
+                        print("PASS: configured English startup passes native text and switches back to Chinese")
+                        return
+
+                    shift_tap()
+                    expect_mode("EN")
+                    native_text("Hello, World! 123; nihap nihaoo?'\t\n")
+                    pump(0.4)
+                    assert request_count() == 0, "English typing requested Chinese predictions"
+                    assert not correction_options(), latest_lookup
+
+                    # A real Shift+A chord types a capital, rather than toggling language.
+                    context.process_key_event(IBus.KEY_Shift_L, 0, 0)
+                    native_text("A")
+                    context.process_key_event(IBus.KEY_Shift_L, 0, shift | release)
+                    pump(0.05)
+                    expect_mode("EN")
+                    shift_tap(IBus.KEY_Shift_R)
+                    expect_mode("中")
+                    before = len(commits)
+                    type_pinyin("nihao")
+                    key(IBus.KEY_space)
+                    wait_for(lambda: len(commits) > before, "Chinese Space input did not resume")
+                    assert commits[before:] == ["你好"], commits[before:]
+                    key(IBus.KEY_space, control)
+                    expect_mode("EN")
+
+                    # Repeat presses and a duplicate release may produce at most one toggle.
+                    for held in (False, True):
+                        set_mode("EN")
+                        before_updates = len(mode_updates)
+                        context.process_key_event(IBus.KEY_Shift_L, 0, 0)
+                        if held:
+                            pump(0.7)
+                        else:
+                            context.process_key_event(IBus.KEY_Shift_L, 0, shift)
+                            context.process_key_event(IBus.KEY_Shift_L, 0, shift)
+                        context.process_key_event(IBus.KEY_Shift_L, 0, shift | release)
+                        pump(0.05)
+                        after_first_release = current_mode()
+                        assert after_first_release == ("EN" if held else "中"), (
+                            f"Shift hold/repeat did not follow the tap rule: held={held}, {mode_property}")
+                        context.process_key_event(IBus.KEY_Shift_L, 0, shift | release)
+                        pump(0.05)
+                        assert current_mode() == after_first_release, "Repeated Shift release toggled twice"
+                        previous, changes = "EN", []
+                        for item in mode_updates[before_updates:]:
+                            observed = item["symbol"] or item["label"]
+                            if observed != previous:
+                                changes.append(observed)
+                                previous = observed
+                        assert len(changes) <= 1, f"Held/repeated Shift toggled multiple times: {changes}"
+
+                    set_mode("中")
+                    before = len(commits)
+                    type_pinyin("nihao")
+                    shift_tap(IBus.KEY_Shift_R)
+                    expect_mode("EN")
+                    assert commits[before:] == ["nihao"], (
+                        f"Switching with a pending composition changed or lost raw Pinyin: {commits[before:]}")
+                    assert not latest_lookup["visible"] and not preedit["visible"]
+
+                    # A press left behind in an old target cannot toggle in a new target.
+                    context.process_key_event(IBus.KEY_Shift_L, 0, 0)
+                    context.focus_out()
+                    pump(0.05)
+                    context.focus_in()
+                    pump(0.05)
+                    context.process_key_event(IBus.KEY_Shift_L, 0, shift | release)
+                    pump(0.05)
+                    expect_mode("EN")
+                    for purpose, hints in ((IBus.InputPurpose.PASSWORD, 0),
+                                           (IBus.InputPurpose.FREE_FORM, int(IBus.InputHints.PRIVATE))):
+                        context.process_key_event(IBus.KEY_Shift_R, 0, 0)
+                        context.set_content_type(purpose, hints)
+                        pump(0.05)
+                        context.process_key_event(IBus.KEY_Shift_R, 0, shift | release)
+                        shift_tap()
+                        context.set_content_type(IBus.InputPurpose.FREE_FORM, 0)
+                        pump(0.05)
+                        expect_mode("EN")
+
+                    set_mode("中")
+                    key(IBus.KEY_j, control | IBus.ModifierType.MOD1_MASK)
+                    shift_tap()
+                    expect_mode("中")
+                    key(IBus.KEY_Escape)
+                    expect_mode("中")
+                    before = len(commits)
+                    type_pinyin("nihao")
+                    key(IBus.KEY_space)
+                    wait_for(lambda: len(commits) > before, "Draft Shift affected normal Chinese input")
+                    assert commits[before:] == ["你好"], commits[before:]
+                    pump(0.4)
+                    assert request_count() == 0, "Mode switching or English input requested Chinese AI"
+                    print("PASS: Shift and Ctrl+Space toggle observable input modes; English passes text; chords, repeats, focus, privacy and draft guards hold")
+                    return
 
                 if scenario == "capture-shortcuts":
                     shortcut = IBus.ModifierType.CONTROL_MASK | IBus.ModifierType.MOD1_MASK

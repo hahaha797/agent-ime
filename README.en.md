@@ -1,6 +1,6 @@
 # Xiaodeng IME (小灯输入法)
 
-[简体中文](README.md) · [Download for Ubuntu 22.04 amd64](https://github.com/hahaha797/agent-ime/releases/download/v0.1.9/agent-ime_0.1.9_amd64.deb) · [v0.1.9 release notes](https://github.com/hahaha797/agent-ime/releases/tag/v0.1.9)
+[简体中文](README.md) · [Latest release: v0.1.9 for Ubuntu 22.04 amd64](https://github.com/hahaha797/agent-ime/releases/download/v0.1.9/agent-ime_0.1.9_amd64.deb) · [v0.1.9 release notes](https://github.com/hahaha797/agent-ime/releases/tag/v0.1.9)
 
 Xiaodeng is a Chinese input method for Ubuntu. It uses IBus and Rime for offline Pinyin and local typo correction. It also offers optional AI text completion, on-demand writing advice, region screenshots you can paste as images, and screen recording.
 
@@ -27,6 +27,14 @@ In **Settings → Keyboard → Input Sources → Chinese (China)**, add **小灯
 | Start or stop recording | `Ctrl+Alt+R` or `agent-ime --record` |
 
 Input-method shortcuts work while Xiaodeng is active and an editable field has focus. The commands also work from a terminal in the current GNOME session.
+
+## Chinese and English modes (source build v0.1.10)
+
+Tap either `Shift` key or press `Ctrl+Space` to switch modes. You can also click the input-mode entry in the IBus menu. The indicator shows `中` for Chinese and `EN` for English. Holding Shift with another key still types uppercase letters without switching modes.
+
+English mode passes letters, numbers, punctuation, spaces, Tab, Enter, and application shortcuts directly to the app. Chinese candidates, correction, and automatic Chinese AI completion resume when you switch back to Chinese. If Pinyin is pending when you switch, it is inserted as typed. Explicit writing-advice and capture shortcuts remain available in English mode.
+
+Chinese is the default startup mode. To start in English, add `[input]` with `mode=english` to `~/.config/agent-ime/settings.ini` and restart IBus. Set `mode=chinese` to restore the default. Build from source to use this version.
 
 ## Screenshots and recording
 

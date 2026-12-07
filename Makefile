@@ -1,7 +1,7 @@
 CC ?= cc
 PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O2
-VERSION := 0.1.9
+VERSION := 0.1.10
 ARCH := $(shell dpkg --print-architecture)
 IBUS_MODULES := ibus-1.0 gio-2.0 rime gtk+-3.0
 BUILD_DIR := build
