@@ -37,6 +37,13 @@
 typedef enum { NORMAL, DRAFT, WAITING, PREVIEW } AgentMode;
 
 typedef struct {
+    const gchar *action;
+    const gchar *setting;
+    guint key;
+    guint modifiers;
+} CaptureShortcut;
+
+typedef struct {
     IBusEngine parent;
     RimeSessionId rime;
     gboolean focused;
@@ -45,6 +52,7 @@ typedef struct {
     gboolean terminal;
     guint purpose;
     guint hints;
+    guint capture_keys_down;
 
     gboolean knows_surrounding;
     guint anchor;
@@ -95,6 +103,10 @@ G_DEFINE_TYPE(AgentEngine, agent_engine, IBUS_TYPE_ENGINE)
 static RimeApi *rime;
 static guint shortcut_key = IBUS_KEY_j;
 static guint shortcut_modifiers = IBUS_CONTROL_MASK | IBUS_MOD1_MASK;
+static CaptureShortcut capture_shortcuts[] = {
+    {"screenshot", "screenshot_shortcut", IBUS_KEY_p, IBUS_CONTROL_MASK | IBUS_MOD1_MASK},
+    {"record", "record_shortcut", IBUS_KEY_r, IBUS_CONTROL_MASK | IBUS_MOD1_MASK},
+};
 static gboolean prediction_enabled = FALSE;
 static guint prediction_delay_ms = 500;
 static gboolean popup_available;
@@ -178,6 +190,54 @@ static void set_status(AgentEngine *self, const gchar *message)
 {
     g_free(self->status);
     self->status = g_strdup(message);
+}
+
+static void launch_capture(AgentEngine *self, const gchar *action)
+{
+    const gchar *override = g_getenv("AGENT_IME_CAPTURE");
+    g_autofree gchar *directory = g_path_get_dirname(backend_path());
+    g_autofree gchar *sibling = g_build_filename(directory, "capture.py", NULL);
+    const gchar *script = override && g_path_is_absolute(override) ? override :
+        g_path_is_absolute(sibling) ? sibling : "/usr/lib/agent-ime/capture.py";
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GSubprocess) process = NULL;
+    if (g_file_test(script, G_FILE_TEST_IS_REGULAR)) {
+        clear_prediction(self);
+        hide_ui(IBUS_ENGINE(self));
+        g_autoptr(GSubprocessLauncher) launcher =
+            g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_SILENCE);
+        g_subprocess_launcher_unsetenv(launcher, "AGENT_IME_API_KEY");
+        g_subprocess_launcher_unsetenv(launcher, "AGENT_IME_CONFIG");
+        process = g_subprocess_launcher_spawn(launcher, &error, "/usr/bin/python3", script,
+                                              action, NULL);
+    }
+    if (!process) {
+        if (error)
+            g_warning("Cannot start capture helper: %s", error->message);
+        set_status(self, "无法启动截屏或录屏，请检查安装");
+        show_auxiliary(self, self->status);
+    }
+}
+
+static gboolean handle_capture_key(AgentEngine *self, guint key, guint modifiers, gboolean release)
+{
+    for (guint i = 0; i < G_N_ELEMENTS(capture_shortcuts); i++) {
+        const CaptureShortcut *shortcut = &capture_shortcuts[i];
+        if (key != shortcut->key)
+            continue;
+        guint bit = 1u << i;
+        if (self->capture_keys_down & bit) {
+            if (release)
+                self->capture_keys_down &= ~bit;
+            return TRUE;
+        }
+        if (!release && modifiers == shortcut->modifiers && self->focused && !self->terminal) {
+            self->capture_keys_down |= bit;
+            launch_capture(self, shortcut->action);
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 static void clear_request(AgentEngine *self)
@@ -1003,12 +1063,15 @@ static gboolean process_key(IBusEngine *engine, guint keyval, guint keycode, gui
     if (state & IBUS_FORWARD_MASK || self->private_field)
         return FALSE;
 
-    if (modifiers == shortcut_modifiers && ibus_keyval_to_lower(keyval) == shortcut_key &&
-        self->focused && !self->terminal) {
+    guint lower_key = ibus_keyval_to_lower(keyval);
+    if (modifiers == shortcut_modifiers && lower_key == shortcut_key && self->focused &&
+        !self->terminal) {
         if (!release && self->mode == NORMAL)
             start_draft(self);
         return TRUE;
     }
+    if (handle_capture_key(self, lower_key, modifiers, release))
+        return TRUE;
     if (self->mode == NORMAL) {
         if (!release && !modifiers && keyval >= IBUS_KEY_1 && keyval <= IBUS_KEY_9 &&
             choose_correction(self, keyval - IBUS_KEY_1)) {
@@ -1079,6 +1142,7 @@ static void focus_in(IBusEngine *engine)
     self->focused = TRUE;
     self->enter_guard_until = 0;
     self->prediction_key_guard = 0;
+    self->capture_keys_down = 0;
     if (!self->private_field && !self->terminal)
         ibus_engine_get_surrounding_text(engine, NULL, NULL, NULL);
 }
@@ -1098,6 +1162,7 @@ static void focus_out(IBusEngine *engine)
     self->focused = FALSE;
     self->enter_guard_until = 0;
     self->prediction_key_guard = 0;
+    self->capture_keys_down = 0;
     reset(engine);
 }
 
@@ -1270,6 +1335,14 @@ static void bus_disconnected(IBusBus *bus, gpointer unused)
     quit_loop(unused);
 }
 
+static gboolean read_shortcut(GKeyFile *settings, const gchar *name, guint *key, guint *modifiers)
+{
+    g_autofree gchar *value = g_key_file_get_string(settings, "ibus", name, NULL);
+    return value && ibus_key_event_from_string(value, key, modifiers) && *key &&
+        (*modifiers & (IBUS_CONTROL_MASK | IBUS_MOD1_MASK | IBUS_SUPER_MASK)) &&
+        !(*modifiers & ~SHORTCUT_MODIFIERS);
+}
+
 static void load_shortcut(void)
 {
     g_autofree gchar *path = g_build_filename(g_get_user_config_dir(), "agent-ime", "settings.ini", NULL);
@@ -1282,13 +1355,22 @@ static void load_shortcut(void)
     gint delay = g_key_file_get_integer(settings, "prediction", "delay_ms", NULL);
     if (delay >= 250 && delay <= 5000)
         prediction_delay_ms = delay;
-    g_autofree gchar *value = g_key_file_get_string(settings, "ibus", "shortcut", NULL);
     guint key, modifiers;
-    if (value && ibus_key_event_from_string(value, &key, &modifiers) && key &&
-        (modifiers & (IBUS_CONTROL_MASK | IBUS_MOD1_MASK | IBUS_SUPER_MASK)) &&
-        !(modifiers & ~SHORTCUT_MODIFIERS)) {
+    if (read_shortcut(settings, "shortcut", &key, &modifiers)) {
         shortcut_key = ibus_keyval_to_lower(key);
         shortcut_modifiers = modifiers;
+    }
+    for (guint i = 0; i < G_N_ELEMENTS(capture_shortcuts); i++) {
+        CaptureShortcut *shortcut = &capture_shortcuts[i];
+        if (read_shortcut(settings, shortcut->setting, &key, &modifiers)) {
+            gboolean ai_selection = modifiers == IBUS_MOD1_MASK && key >= IBUS_KEY_1 && key <= IBUS_KEY_3;
+            gboolean submit_advice = modifiers == IBUS_CONTROL_MASK &&
+                (key == IBUS_KEY_Return || key == IBUS_KEY_KP_Enter);
+            if (!ai_selection && !submit_advice) {
+                shortcut->key = ibus_keyval_to_lower(key);
+                shortcut->modifiers = modifiers;
+            }
+        }
     }
 }
 
@@ -1301,7 +1383,7 @@ int main(int argc, char **argv)
     }
     g_autofree gchar *data_dir = g_build_filename(g_get_user_data_dir(), "agent-ime", "rime", NULL);
     if (g_mkdir_with_parents(data_dir, 0700) != 0) {
-        g_printerr("Cannot create Agent IME Rime data directory.\n");
+        g_printerr("Cannot create Xiaodeng IME Rime data directory.\n");
         return 1;
     }
     ibus_init();
@@ -1318,9 +1400,9 @@ int main(int argc, char **argv)
     const gchar *shared_data = g_getenv("AGENT_IME_RIME_DATA");
     traits.shared_data_dir = shared_data && *shared_data ? shared_data : AGENT_IME_RIME_DATA_DIR;
     traits.user_data_dir = data_dir;
-    traits.distribution_name = "Agent IME";
+    traits.distribution_name = "小灯输入法";
     traits.distribution_code_name = ENGINE_NAME;
-    traits.distribution_version = "0.1.6";
+    traits.distribution_version = "0.1.9";
     traits.app_name = "rime.agent-ime";
     traits.log_dir = data_dir;
     traits.min_log_level = 2;
@@ -1337,22 +1419,22 @@ int main(int argc, char **argv)
     if (acquired == IBUS_BUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) {
         if (register_component) {
             IBusComponent *component = ibus_component_new(BUS_NAME,
-                "Offline Pinyin with AI predictions", "0.1.6", "GPL-3.0-or-later",
+                "Xiaodeng IME with offline Pinyin and AI suggestions", "0.1.9", "GPL-3.0-or-later",
                 "hahaha797", "https://github.com/hahaha797/agent-ime", "", "");
             ibus_component_add_engine(component, ibus_engine_desc_new(ENGINE_NAME,
-                "智能建议拼音", "双行候选：普通拼音和 AI 预测", "zh_CN",
+                "小灯输入法", "离线拼音和智能建议", "zh_CN",
                 "GPL-3.0-or-later", "hahaha797", "ibus-keyboard", "default"));
             gboolean registered = ibus_bus_register_component(bus, component);
             g_object_unref(component);
             if (!registered)
-                g_printerr("Cannot dynamically register Agent IME.\n");
+                g_printerr("Cannot dynamically register Xiaodeng IME.\n");
         }
         g_signal_connect(bus, "disconnected", G_CALLBACK(bus_disconnected), NULL);
         g_unix_signal_add(SIGTERM, quit_loop, NULL);
         g_unix_signal_add(SIGINT, quit_loop, NULL);
         ibus_main();
     } else {
-        g_printerr("Cannot register Agent IME with IBus.\n");
+        g_printerr("Cannot register Xiaodeng IME with IBus.\n");
     }
     g_object_unref(factory);
     g_object_unref(bus);

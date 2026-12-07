@@ -5,7 +5,9 @@ Section: utils
 Priority: optional
 Maintainer: hahaha797 <1205574483@qq.com>
 Homepage: https://github.com/hahaha797/agent-ime
-Depends: ibus (>= 1.5.26), libibus-1.0-5 (>= 1.5.26), libglib2.0-0 (>= 2.72), libgtk-3-0 (>= 3.24), libc6 (>= 2.34), librime1 (>= 1.7.3), librime-data, rime-data-luna-pinyin, python3 (>= 3.10)
-Description: Offline Pinyin input with on-demand writing advice
- An IBus input source for Ubuntu 22.04. Rime provides offline Pinyin and
- a configurable chat completion service provides advice on explicit request.
+Depends: ibus (>= 1.5.26), libibus-1.0-5 (>= 1.5.26), libglib2.0-0 (>= 2.72), libgtk-3-0 (>= 3.24), libc6 (>= 2.34), librime1 (>= 1.7.3), librime-data, rime-data-luna-pinyin, python3 (>= 3.10),
+ python3-gi, gir1.2-gtk-3.0, gir1.2-gdkpixbuf-2.0, gir1.2-gstreamer-1.0, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, xdg-desktop-portal, xdg-desktop-portal-gnome, gnome-screenshot
+Description: Xiaodeng IME - offline Pinyin input with writing advice
+ Xiaodeng IME (小灯输入法) is an IBus input source for Ubuntu 22.04.
+ Rime provides offline Pinyin and a configurable chat completion service
+ provides advice on request. Supports screenshots and screen recording on GNOME.

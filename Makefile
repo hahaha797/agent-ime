@@ -1,7 +1,7 @@
 CC ?= cc
 PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O2
-VERSION := 0.1.6
+VERSION := 0.1.9
 ARCH := $(shell dpkg --print-architecture)
 IBUS_MODULES := ibus-1.0 gio-2.0 rime gtk+-3.0
 BUILD_DIR := build
@@ -26,15 +26,20 @@ install: $(ENGINE)
 	install -Dm755 $(ENGINE) "$(DESTDIR)$(ENGINE_DIR)/agent-ime"
 	install -Dm644 backend.py "$(DESTDIR)$(ENGINE_DIR)/backend.py"
 	install -Dm644 prediction_history.py "$(DESTDIR)$(ENGINE_DIR)/prediction_history.py"
-	install -Dm755 packaging/agent-ime "$(DESTDIR)/usr/bin/agent-ime"
+	install -Dm644 capture.py "$(DESTDIR)$(ENGINE_DIR)/capture.py"
+	install -Dm755 packaging/agent-ime "$(DESTDIR)$(ENGINE_DIR)/cli"
+	install -d "$(DESTDIR)/usr/bin"
+	ln -sfnT ../lib/agent-ime/cli "$(DESTDIR)/usr/bin/agent-ime"
 	install -Dm644 packaging/agent-ime.xml "$(DESTDIR)$(COMPONENT_DIR)/agent-ime.xml"
 	install -Dm644 README.md "$(DESTDIR)/usr/share/doc/agent-ime/README.md"
+	install -Dm644 README.en.md "$(DESTDIR)/usr/share/doc/agent-ime/README.en.md"
+	install -Dm644 docs/candidates-correction.png "$(DESTDIR)/usr/share/doc/agent-ime/docs/candidates-correction.png"
 	install -Dm644 LICENSE "$(DESTDIR)/usr/share/doc/agent-ime/LICENSE"
 	install -Dm644 packaging/copyright "$(DESTDIR)/usr/share/doc/agent-ime/copyright"
 
 deb: $(PACKAGE)
 
-$(PACKAGE): $(ENGINE) backend.py prediction_history.py packaging/agent-ime packaging/agent-ime.xml packaging/control packaging/copyright README.md LICENSE Makefile
+$(PACKAGE): $(ENGINE) backend.py prediction_history.py capture.py packaging/agent-ime packaging/agent-ime.xml packaging/control packaging/copyright README.md README.en.md docs/candidates-correction.png LICENSE Makefile
 	rm -rf "$(PACKAGE_ROOT)"
 	$(MAKE) install DESTDIR="$(abspath $(PACKAGE_ROOT))"
 	mkdir -p "$(PACKAGE_ROOT)/DEBIAN" dist
@@ -43,7 +48,7 @@ $(PACKAGE): $(ENGINE) backend.py prediction_history.py packaging/agent-ime packa
 	dpkg-deb --root-owner-group --build "$(PACKAGE_ROOT)" "$@"
 
 test:
-	PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest -v test_backend
+	PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest -v test_backend test_capture
 
 test-engine: $(ENGINE)
 	PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 test_engine.py -v

@@ -1,2 +1,13 @@
 #!/bin/sh
-exec /usr/bin/python3 /usr/lib/agent-ime/backend.py "$@"
+agent_ime_dir=$(dirname -- "$(readlink -f -- "$0")")
+
+case "${1:-}" in
+    --screenshot|--region-screenshot|--record)
+        action=${1#--}
+        shift
+        exec /usr/bin/python3 "$agent_ime_dir/capture.py" "$action" "$@"
+        ;;
+    *)
+        exec /usr/bin/python3 "$agent_ime_dir/backend.py" "$@"
+        ;;
+esac

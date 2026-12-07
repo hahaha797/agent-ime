@@ -52,6 +52,9 @@ class EngineTests(unittest.TestCase):
     def test_prediction_retries_rime_duplicates_and_shows_novel_candidate(self):
         self.run_session("duplicate-model")
 
+    def test_capture_shortcuts_only_launch_once_and_do_not_share_model_settings(self):
+        self.run_session("capture-shortcuts")
+
     def test_local_correction_candidates_selection_and_cancellation(self):
         self.run_session("correction")
 
@@ -139,6 +142,19 @@ def session(scenario):
             os.environ["LD_LIBRARY_PATH"] = str(RUNTIME / "lib/x86_64-linux-gnu") + ":" + os.environ.get("LD_LIBRARY_PATH", "")
         for name in ("DISPLAY", "WAYLAND_DISPLAY", "AGENT_IME_API_KEY"):
             os.environ.pop(name, None)
+
+        capture_log = base / "capture.jsonl"
+        if scenario == "capture-shortcuts":
+            helper = base / "capture.py"
+            helper.write_text(
+                "import json, os, sys\n"
+                f"with open({str(capture_log)!r}, 'a', encoding='utf-8') as log:\n"
+                "    log.write(json.dumps([sys.argv[1], 'AGENT_IME_API_KEY' in os.environ, "
+                "'AGENT_IME_CONFIG' in os.environ]) + '\\n')\n",
+                encoding="utf-8",
+            )
+            os.environ["AGENT_IME_CAPTURE"] = str(helper)
+            os.environ["AGENT_IME_API_KEY"] = "not-a-real-key"
 
         (base / "components/agent-ime.xml").write_text(f"""<?xml version="1.0"?>
 <component><name>org.freedesktop.IBus.AgentIME</name>
@@ -270,6 +286,46 @@ def session(scenario):
                     number = int(digits[0])
                     assert number == index + 1 and number <= 9, latest_lookup
                     return ord(str(number))
+
+                if scenario == "capture-shortcuts":
+                    shortcut = IBus.ModifierType.CONTROL_MASK | IBus.ModifierType.MOD1_MASK
+
+                    def invocations():
+                        if not capture_log.exists():
+                            return []
+                        return [json.loads(line) for line in capture_log.read_text().splitlines()]
+
+                    assert context.process_key_event(IBus.KEY_p, 0, shortcut)
+                    assert context.process_key_event(IBus.KEY_p, 0, shortcut)
+                    wait_for(lambda: len(invocations()) == 1, "Screenshot shortcut did not launch")
+                    assert context.process_key_event(
+                        IBus.KEY_p, 0, shortcut | IBus.ModifierType.RELEASE_MASK)
+                    pump(0.1)
+                    assert invocations() == [["screenshot", False, False]], invocations()
+                    for total in (2, 3):
+                        assert key(IBus.KEY_r, shortcut)
+                        wait_for(lambda: len(invocations()) == total, "Record toggle did not launch")
+                    assert invocations()[1:] == [["record", False, False]] * 2, invocations()
+
+                    for purpose, hints in (
+                        (IBus.InputPurpose.PASSWORD, 0),
+                        (IBus.InputPurpose.FREE_FORM, int(IBus.InputHints.PRIVATE)),
+                        (IBus.InputPurpose.TERMINAL, 0),
+                    ):
+                        context.set_content_type(purpose, hints)
+                        pump(0.1)
+                        key(IBus.KEY_p, shortcut)
+                        key(IBus.KEY_r, shortcut)
+                        pump(0.15)
+                        assert len(invocations()) == 3, "Capture opened in a protected input field"
+
+                    fresh()
+                    type_pinyin("nihao")
+                    key(IBus.KEY_space)
+                    wait_for(lambda: commits == ["你好"], "Offline Pinyin stopped working after capture")
+                    assert request_count() == 0
+                    print("PASS: screenshot, recording toggle, repeat guard, and protected field shortcuts")
+                    return
 
                 if scenario in ("correction", "correction-disabled"):
                     # A correction adds an explicit choice; ordinary Space keeps its meaning.

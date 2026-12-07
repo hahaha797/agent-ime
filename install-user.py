@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Install a built Agent IME for the current GNOME/IBus user without root."""
+"""Install Xiaodeng IME (小灯输入法) for the current GNOME/IBus user without root."""
 
 import argparse
 import os
@@ -32,14 +32,15 @@ def copy_atomic(source, target):
 
 def install():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--activate", action="store_true", help="restart IBus and add the GNOME input source")
+    parser.add_argument("--activate", action="store_true",
+                        help="restart IBus and add Xiaodeng IME to GNOME input sources")
     args = parser.parse_args()
     repo = Path(__file__).resolve().parent
     prefix = Path.home() / ".local"
     target = prefix / "lib/agent-ime"
     target.mkdir(parents=True, exist_ok=True)
     copy_atomic(repo / "build/agent-ime", target / "engine")
-    for name in ("backend.py", "prediction_history.py"):
+    for name in ("backend.py", "prediction_history.py", "capture.py"):
         copy_atomic(repo / name, target / name)
     runtime = repo / "build/runtime/usr"
     libdir = target / "lib"
@@ -59,8 +60,11 @@ def install():
           'export AGENT_IME_RIME_DATA="$agent_ime_dir/rime-data"\n'
           'export AGENT_IME_BACKEND="$agent_ime_dir/backend.py"\n'
           'exec "$agent_ime_dir/engine" "$@"\n', executable=True)
-    write(prefix / "bin/agent-ime", "#!/bin/sh\nexec /usr/bin/python3 "
-          + shlex.quote(str(target / "backend.py")) + ' "$@"\n', executable=True)
+    launcher_path = target / "cli"
+    copy_atomic(repo / "packaging/agent-ime", launcher_path)
+    launcher_path.chmod(0o755)
+    write(prefix / "bin/agent-ime", "#!/bin/sh\nexec "
+          + shlex.quote(str(launcher_path)) + ' "$@"\n', executable=True)
     component_path = prefix / "share/ibus/component/agent-ime.xml"
     component = ET.parse(repo / "packaging/agent-ime.xml")
     component.find("exec").text = shlex.quote(str(target / "run-engine"))
@@ -74,14 +78,16 @@ def install():
     if not settings.exists():
         write(settings, "[prediction]\nenabled=false\ndelay_ms=500\n\n"
               "[correction]\nenabled=true\n\n[ibus]\nshortcut=Control+Alt+j\n")
-    for name in ("README.md", "LICENSE"):
+    for name in ("README.md", "README.en.md", "LICENSE"):
         copy_atomic(repo / name, target / name)
+    (target / "docs").mkdir(exist_ok=True)
+    copy_atomic(repo / "docs/candidates-correction.png", target / "docs/candidates-correction.png")
     env = dict(os.environ, LD_LIBRARY_PATH=str(libdir))
     linked = subprocess.run(["ldd", str(target / "engine")], env=env,
                             check=True, capture_output=True, text=True).stdout
     if "not found" in linked:
         raise SystemExit("Missing runtime libraries:\n" + linked)
-    print(f"Installed: {target}")
+    print(f"小灯输入法已安装到 {target}")
     if args.activate:
         from gi.repository import Gio
 
@@ -99,7 +105,7 @@ def install():
 
             sources.set_value("sources", GLib.Variant("a(ss)", values + [("ibus", "agent-ime")]))
             Gio.Settings.sync()
-        print("Added GNOME input source: 智能建议拼音 (Super+Space to switch)")
+        print("GNOME 输入源已启用小灯输入法，按 Super+Space 切换。")
 
 
 if __name__ == "__main__":
