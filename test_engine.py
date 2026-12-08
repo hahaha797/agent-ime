@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -145,11 +146,14 @@ def session(scenario):
             AGENT_IME_CONFIG=str(settings / "config.json"),
             AGENT_IME_BACKEND=str(ROOT / "backend.py"),
         )
+        if not os.environ.get("AGENT_IME_TEST_DISPLAY"):
+            os.environ["GDK_BACKEND"] = "x11"
         if (RUNTIME / "share/rime-data").is_dir():
             os.environ["AGENT_IME_RIME_DATA"] = str(RUNTIME / "share/rime-data")
         if (RUNTIME / "lib/x86_64-linux-gnu").is_dir():
             os.environ["LD_LIBRARY_PATH"] = str(RUNTIME / "lib/x86_64-linux-gnu") + ":" + os.environ.get("LD_LIBRARY_PATH", "")
-        for name in ("DISPLAY", "WAYLAND_DISPLAY", "AGENT_IME_API_KEY"):
+        for name in (("AGENT_IME_API_KEY",) if os.environ.get("AGENT_IME_TEST_DISPLAY")
+                     else ("DISPLAY", "WAYLAND_DISPLAY", "AGENT_IME_API_KEY")):
             os.environ.pop(name, None)
 
         capture_log = base / "capture.jsonl"
@@ -165,9 +169,14 @@ def session(scenario):
             os.environ["AGENT_IME_CAPTURE"] = str(helper)
             os.environ["AGENT_IME_API_KEY"] = "not-a-real-key"
 
+        # Recent IBus may launch engines through systemd without the test environment.
+        engine_env = {name: value for name, value in os.environ.items()
+                      if name.startswith(("IBUS_", "XDG_", "AGENT_IME_")) or
+                      name in ("DISPLAY", "WAYLAND_DISPLAY", "GDK_BACKEND", "LD_LIBRARY_PATH")}
+        engine_command = shlex.join(["/usr/bin/env", *[f"{k}={v}" for k, v in engine_env.items()], str(ENGINE)])
         (base / "components/agent-ime.xml").write_text(f"""<?xml version="1.0"?>
 <component><name>org.freedesktop.IBus.AgentIME</name>
-<description>Isolated integration test</description><exec>{escape(str(ENGINE))}</exec>
+<description>Isolated integration test</description><exec>{escape(engine_command)}</exec>
 <version>0.1.1</version><author>test</author><license>GPL-3.0-or-later</license>
 <engines><engine><name>agent-ime</name><longname>Agent IME Test</longname>
 <description>test</description><language>zh_CN</language><layout>default</layout>
@@ -179,7 +188,7 @@ def session(scenario):
         from gi.repository import Gio, GLib, IBus, Gtk
 
         # A headless fallback exercises signals without opening windows on the desktop.
-        assert not Gtk.init_check()[0]
+        assert Gtk.init_check()[0] == bool(os.environ.get("AGENT_IME_TEST_DISPLAY"))
         IBus.init()
         log_path = base / "ibus.log"
         with log_path.open("w+") as log:
@@ -189,6 +198,7 @@ def session(scenario):
                 f"--address={os.environ['IBUS_ADDRESS']}",
             ], stdout=log, stderr=log)
             bus = None
+            engine_process = None
 
             def pump(seconds=0.05):
                 end = time.monotonic() + seconds
@@ -217,6 +227,8 @@ def session(scenario):
                 assert bus.is_connected(), "Cannot connect to isolated IBus"
                 wait_for(lambda: any(x.get_name() == "agent-ime" for x in bus.list_engines()),
                          "Temporary engine component was not discovered")
+                engine_process = subprocess.Popen([str(ENGINE), "--register"], stdout=log, stderr=log)
+                pump(0.5)
                 context = bus.create_input_context("agent-ime-integration-test")
                 context.set_capabilities(int(
                     IBus.Capabilite.PREEDIT_TEXT | IBus.Capabilite.AUXILIARY_TEXT |
@@ -291,6 +303,7 @@ def session(scenario):
                             signal, None, None, Gio.DBusSignalFlags.NONE, engine_property_signal,
                         )
                 context.focus_in()
+                bus.set_global_engine("agent-ime")
                 context.set_engine("agent-ime")
                 wait_for(lambda: context.get_engine() and context.get_engine().get_name() == "agent-ime",
                          "Engine did not attach to the test input context")
@@ -779,6 +792,9 @@ def session(scenario):
             finally:
                 if bus and bus.is_connected():
                     bus.exit(False)
+                if engine_process is not None:
+                    engine_process.terminate()
+                    engine_process.wait(timeout=5)
                 daemon.terminate()
                 try:
                     daemon.wait(timeout=5)
