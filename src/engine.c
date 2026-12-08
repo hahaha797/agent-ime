@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <string.h>
 #include <gtk/gtk.h>
+#include <gdk/gdkx.h>
 #include "candidate-popup.h"
 #include "pinyin-corrector.h"
 
@@ -1389,8 +1390,26 @@ static void popup_selected(gboolean ai, guint index, gpointer data)
 static void candidate_clicked(IBusEngine *engine, guint index, guint button, guint state)
 {
     (void)state;
-    if (button == 1)
-        popup_selected(((AgentEngine *)engine)->fallback_predictions, index, engine);
+    AgentEngine *self = (AgentEngine *)engine;
+    if (button != 1)
+        return;
+    /* Native IBus tables report absolute indices, including the placeholder
+     * page used to expose Rime's previous-page control. Rime expects a
+     * page-relative candidate index. */
+    if (!self->popup && !self->fallback_predictions && self->rime &&
+        (self->mode == NORMAL || self->mode == DRAFT)) {
+        RIME_STRUCT(RimeContext, context);
+        if (rime->get_context(self->rime, &context)) {
+            guint offset = context.menu.page_no > 0 ? context.menu.page_size : 0;
+            guint count = context.menu.num_candidates + self->correction_count;
+            gboolean valid = index >= offset && index - offset < count;
+            rime->free_context(&context);
+            if (!valid)
+                return;
+            index -= offset;
+        }
+    }
+    popup_selected(self->fallback_predictions, index, engine);
 }
 
 static void property_activate(IBusEngine *engine, const gchar *name, guint state)
@@ -1509,7 +1528,13 @@ int main(int argc, char **argv)
         return 1;
     }
     ibus_init();
-    popup_available = gtk_init_check(&argc, &argv);
+    /* Wayland compositors own global window placement. Let the IBus panel
+     * render candidates rather than positioning an independent GTK window.
+     * Check the session too: an engine may inherit an Xwayland GDK backend. */
+    gboolean gtk_available = gtk_init_check(&argc, &argv);
+    popup_available = gtk_available &&
+        GDK_IS_X11_DISPLAY(gdk_display_get_default()) &&
+        g_strcmp0(g_getenv("XDG_SESSION_TYPE"), "wayland") != 0;
     load_shortcut();
     IBusBus *bus = ibus_bus_new();
     if (!ibus_bus_is_connected(bus)) {
