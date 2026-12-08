@@ -43,6 +43,12 @@ mode=english
 
 改成 `mode=chinese` 可恢复默认中文。源码构建安装方法见下文。
 
+## Ubuntu 26.04 / Wayland 本地适配
+
+在 Wayland 会话（包括通过 Xwayland 启动引擎）使用 GNOME/IBus 原生候选界面，避免 GTK 独立候选窗无法跟随光标的问题。X11 会话继续使用原有候选窗。原生候选界面支持拼音、本地纠错、翻页和键盘选字；AI 推荐通过原生辅助文字显示，仍可按 Tab / Alt+数字选择。
+
+用户目录安装：`make` 后执行 `/usr/bin/python3 install-user.py --activate`，按 Super+Space 切换。详见 [Ubuntu 26.04 / Wayland 适配说明](docs/ubuntu-26.04-wayland.md)，包含安装、AI 预测、截图快捷键、测试结果及已知限制。
+
 ## 截图与录屏
 
 框选时拖动鼠标，松开后保存。按 `Esc` 取消会保留原剪贴板。普通截图和框选截图都保存 PNG 到系统「图片」目录的 `Agent IME` 子目录，并复制图片到剪贴板。看到桌面通知后，可在支持图片粘贴的应用中按 `Ctrl+V`。

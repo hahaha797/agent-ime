@@ -67,3 +67,7 @@ See the [build and troubleshooting instructions](README.md#构建与排查) for 
 Bug reports and suggestions are welcome. Please include your Ubuntu version, session type, and steps to reproduce. [GitHub Issues](https://github.com/hahaha797/agent-ime/issues) · [Email 1205574483@qq.com](mailto:1205574483@qq.com)
 
 Created by [hahaha797](https://github.com/hahaha797). Licensed under [GPL-3.0-or-later](LICENSE).
+
+## Ubuntu 26.04 / Wayland
+
+On Wayland, candidates use the native GNOME/IBus panel; X11 retains the GTK popup. See the [Ubuntu 26.04 / Wayland adaptation guide (Chinese)](docs/ubuntu-26.04-wayland.md) for installation, AI prediction, shortcuts, validation results, and limitations.
